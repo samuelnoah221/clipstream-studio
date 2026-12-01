@@ -4912,6 +4912,112 @@ def render_stage7_music() -> None:
 # ===================== END BACKGROUND TRACK (MUSIC) =====================
 
 
+# ======================= IMPORT DOWNLOADED CLIPS =======================
+IMPORT_VIDEO_EXTS = ["mp4", "mov", "mkv", "webm", "m4v"]
+
+
+def build_imported_clip_record(video_path: str, display_name: str, srt_path: str | None = None) -> dict:
+    """Turn a downloaded clip file into the same kind of clip record the app makes itself."""
+    info = probe_video(str(video_path))
+    dur = float(info.get("duration") or 0)
+    w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+    if dur <= 0.1 or w <= 0 or h <= 0:
+        raise ValueError("this file has no readable video.")
+    if h > w:
+        aspect = "9:16 Vertical" if abs(w / h - 9 / 16) < 0.06 else "4:5 Portrait"
+    elif h == w:
+        aspect = "1:1 Square"
+    else:
+        aspect = "16:9 Landscape"
+    stem = Path(display_name).stem or "Imported clip"
+    excerpt = ""
+    cues = []
+    if srt_path and Path(srt_path).exists():
+        try:
+            cues = parse_srt_file(srt_path)
+            excerpt = normalize_english_subtitle_text(" ".join(c[2] for c in cues))[:600]
+        except Exception:
+            cues = []
+    rec = {
+        "name": f"{stem} ({aspect})",
+        "path": str(video_path),
+        "srt_path": str(srt_path) if (srt_path and cues) else None,
+        "start": 0.0,
+        "end": round(dur, 1),
+        "aspect": aspect,
+        "resolution": f"{w}x{h}",
+        "meta": {
+            "mode": "Imported Clip",
+            "title": stem,
+            "source_video_name": display_name,
+            "hook": "",
+            "transcript_excerpt": excerpt,
+            "subtitles_burned_en": False,
+            "actual_seconds": round(dur, 1),
+        },
+        "caption_style": "Hook / Viral",
+        "youtube": "", "instagram": "", "facebook": "", "caption": "", "description": "",
+    }
+    if srt_path and cues:
+        rec["external_srt_path"] = str(srt_path)
+        rec["external_srt_name"] = Path(srt_path).name
+    return rec
+
+
+def render_import_clips_panel() -> None:
+    """Put back clips you downloaded earlier (e.g. after losing the workspace) so you can still add a track,
+    logo, subtitles and captions to them."""
+    ss = st.session_state
+    for m in ss.pop("imp_msgs", []) or []:
+        st.success(m)
+    ctr = int(ss.get("imp_ctr", 0))
+    with st.expander("📥 Import clips you already downloaded (lost your workspace? start here)",
+                     expanded=not bool(ss.get("clips"))):
+        st.caption(
+            "Upload the clip file(s) you downloaded before. They join **Videos Extracted** like normal clips, so you can "
+            "add a background track (Stage 7), stamp a logo, burn subtitles and write captions. "
+            "Nothing is re-encoded just by importing."
+        )
+        vids = st.file_uploader("Downloaded clip(s)", type=IMPORT_VIDEO_EXTS, accept_multiple_files=True,
+                                key=f"imp_clips_up_{ctr}")
+        srts = st.file_uploader("Optional: matching subtitle file(s) (.SRT), same name as the clip",
+                                type=["srt"], accept_multiple_files=True, key=f"imp_clips_srt_{ctr}")
+        if vids and st.button(f"📥 Import {len(vids)} clip(s) into this workspace", type="primary",
+                              width="stretch", key=f"imp_clips_btn_{ctr}"):
+            srt_by_stem = {Path(s.name).stem.lower(): s for s in (srts or [])}
+            msgs: list[str] = []
+            added = 0
+            with st.spinner("Importing clips..."):
+                for f in vids:
+                    try:
+                        if getattr(f, "size", 0) > MAX_UPLOAD_MB * 1024 * 1024:
+                            raise ValueError(f"over the {MAX_UPLOAD_MB} MB limit.")
+                        vp = save_upload(f)
+                        srt_file = srt_by_stem.get(Path(f.name).stem.lower())
+                        if srt_file is None and len(vids) == 1 and len(srts or []) == 1:
+                            srt_file = srts[0]
+                        sp = save_upload(srt_file, suffix=".srt") if srt_file else None
+                        try:
+                            rec = build_imported_clip_record(str(vp), f.name, str(sp) if sp else None)
+                        except Exception:
+                            Path(vp).unlink(missing_ok=True)
+                            if sp:
+                                Path(sp).unlink(missing_ok=True)
+                            raise
+                        ss["clips"].append(rec)
+                        added += 1
+                        msgs.append(f"Imported {f.name} ({rec['aspect']}, {fmt_time(rec['end'])})"
+                                    + (" with subtitles" if rec.get("external_srt_path") else "") + ".")
+                    except Exception as exc:
+                        st.error(f"{f.name}: {exc}")
+            if added:
+                save_workspace_state(checkpoint_label="clips_imported")
+                ss["imp_msgs"] = msgs
+                ss["imp_ctr"] = ctr + 1      # fresh uploaders, so a second click can't import the same files twice
+                st.rerun()
+# ===================== END IMPORT DOWNLOADED CLIPS =====================
+
+
 def sync_auto_clip_count(source_key: str):
     try:
         val = max(1, min(6, int(st.session_state.get(source_key, 2))))
@@ -6039,6 +6145,7 @@ elif page == "Saved Work":
 if page == "Videos Extracted":
     st.subheader("Videos Extracted")
     st.caption("Upload SRT & logo side-by-side anytime (even after finishing a clip), stamp logo onto rendered clips, generate multi-platform captions, or burn subtitles.")
+    render_import_clips_panel()
     render_srt_and_logo_beside(key_prefix="postclip_beside", title="Post-Clip SRT & Logo Upload (Side-by-Side)")
 
     if st.session_state.clips:
