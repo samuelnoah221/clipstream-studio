@@ -653,6 +653,8 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = st.session_state.get(k, dv)
     custom = st.session_state.get("custom_looks")
     payload["custom_looks"] = custom if isinstance(custom, dict) else {}
+    for k in MUSIC_STATE_KEYS:
+        payload[k] = st.session_state.get(k, MUSIC_DEFAULTS[k])
     return payload
 
 
@@ -798,7 +800,7 @@ def apply_state_payload(data: dict) -> bool:
     )
     sync_active_video_to_legacy_keys()
 
-    for path_key in ("voiceover_audio_path", "logo_path", "full_srt_path"):
+    for path_key in ("voiceover_audio_path", "logo_path", "full_srt_path", "music_path"):
         pv = st.session_state.get(path_key)
         st.session_state[path_key] = pv if (pv and Path(pv).exists()) else None
 
@@ -4171,6 +4173,8 @@ def init_state():
     }
     for k, v in STYLE_DEFAULTS.items():
         defaults.setdefault(k, v)
+    for k, v in MUSIC_DEFAULTS.items():
+        defaults.setdefault(k, v)
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
@@ -4489,6 +4493,423 @@ def render_look_studio(prefix: str = "ls"):
             st.image(pp, caption="Preview (what your clips will look like)", width=300)
         else:
             st.caption("Press **Preview this look** to see a frame here.")
+
+
+# ======================= BACKGROUND TRACK (MUSIC) =======================
+# Paste this whole block into your app file, just ABOVE the line:   def sync_auto_clip_count(source_key: str):
+# (The numbered edits that connect it are listed in the reply / README.)
+#
+# What it does
+#  * You upload ONE track (any length). Before clipping: it is added automatically to every new clip.
+#    After clipping: Stage 7 adds / replaces / removes it on clips you already extracted.
+#  * Track longer than the clip  -> it picks the strongest steady moment of the track that fits the clip length.
+#    Track shorter than the clip -> it loops and fades out at the end.
+#  * Sound check: it measures loudness (LUFS) of the original sound and of the chosen moment, then sets the track
+#    that many dB BELOW the original, ducks it automatically while someone talks, fades in/out, and limits peaks.
+#  * Quality: the VIDEO stream is copied bit-for-bit (-c:v copy). Container / extension / resolution / fps never change.
+#    Only the audio is re-encoded (AAC 256k, same sample rate as the clip).
+
+MUSIC_DEFAULTS = {
+    "music_path": None,
+    "music_name": None,
+    "music_under_db": 14.0,          # how far BELOW the original sound the track sits
+    "music_duck": True,              # lower the track automatically while the original sound is loud (speech)
+    "music_fade_s": 1.0,
+    "music_moment_mode": "Auto (best moment)",
+    "music_manual_start": 0.0,
+    "music_auto_apply": True,        # add the track automatically to every newly rendered clip
+    "music_replace_original": False, # True = drop the original sound, track only
+}
+MUSIC_MOMENT_MODES = ["Auto (best moment)", "Manual start"]
+MUSIC_STATE_KEYS = list(MUSIC_DEFAULTS.keys())
+MUSIC_EXTS = ["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus"]
+STATE_FIELDS += MUSIC_STATE_KEYS
+
+
+def music_ready() -> bool:
+    p = st.session_state.get("music_path")
+    return bool(p and Path(p).exists())
+
+
+def _audio_sample_rate(path: str, default: int = 44100) -> int:
+    try:
+        p = run_cmd([
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate", "-of", "default=nw=1:nk=1", str(path),
+        ], timeout=30)
+        v = int((p.stdout or "").strip().splitlines()[0])
+        return v if 8000 <= v <= 96000 else default
+    except Exception:
+        return default
+
+
+def measure_lufs(path: str, start: float = 0.0, dur: float | None = None) -> float | None:
+    """Integrated loudness (LUFS) of a file/section. None if there is no usable audio."""
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{max(0.0, float(start)):.2f}"]
+    if dur:
+        cmd += ["-t", f"{max(0.5, float(dur)):.2f}"]
+    cmd += ["-i", str(path), "-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"]
+    try:
+        p = run_cmd(cmd, timeout=240)
+    except Exception:
+        return None
+    m = re.search(r'\{[^{}]*"input_i"[^{}]*\}', p.stderr or "", re.S)
+    if not m:
+        return None
+    try:
+        v = float(json.loads(m.group(0))["input_i"])
+    except Exception:
+        return None
+    return v if (v == v and v > -70.0) else None
+
+
+def pick_music_start(track_path: str, track_dur: float, clip_dur: float,
+                     mode: str = "Auto (best moment)", manual_start: float = 0.0) -> tuple[float, bool]:
+    """(start second inside the track, needs_loop). Longer track -> best moment; shorter -> loop from 0."""
+    clip_dur = max(0.5, float(clip_dur))
+    track_dur = max(0.5, float(track_dur))
+    if track_dur < clip_dur - 0.3:
+        return 0.0, True
+    max_s = max(0.0, track_dur - clip_dur)
+    if max_s <= 0.3:
+        return 0.0, False
+    if str(mode).startswith("Manual"):
+        return round(max(0.0, min(max_s, float(manual_start or 0.0))), 1), False
+
+    prof = None
+    try:
+        prof = compute_energy_profile(track_path, track_dur, True)
+    except Exception:
+        prof = None
+    lo = min(max_s, track_dur * 0.05)                        # skip the very start (intro)
+    hi = max(lo, min(max_s, track_dur * 0.95 - clip_dur))    # and the very end (outro)
+    if not prof or len(prof) < 3:
+        return round(min(max_s, max(lo, track_dur * 0.25)), 1), False
+
+    n = len(prof)
+    arr = [float(x) for x in prof] + [float(prof[-1])] * 2
+    pre = [0.0]
+    pre2 = [0.0]
+    for v in arr:
+        pre.append(pre[-1] + v)
+        pre2.append(pre2[-1] + v * v)
+    w = max(1, int(round(clip_dur)))
+    best_s, best_sc = float(math.ceil(lo)), -1e9
+    s = float(math.ceil(lo))
+    while s <= hi + 1e-6:
+        i0 = int(s)
+        i1 = min(len(arr), i0 + w)
+        span = max(1, i1 - i0)
+        mean = (pre[i1] - pre[i0]) / span
+        var = max(0.0, (pre2[i1] - pre2[i0]) / span - mean * mean)
+        # strong AND steady (no long silent gaps / no sudden spikes); a tiny bias to later-than-intro
+        sc = mean - 0.35 * math.sqrt(var) + 0.02 * (s / max(1.0, track_dur))
+        if sc > best_sc:
+            best_sc, best_s = sc, s
+        s += 1.0
+    return round(max(0.0, min(max_s, best_s)), 1), False
+
+
+def _clamp(v: float, a: float, b: float) -> float:
+    return max(a, min(b, v))
+
+
+def mix_music_into_file(base: str, out_path: str, music: str, start: float, clip_dur: float, loop: bool,
+                        gain_db: float, duck: bool, fade_s: float, replace_original: bool,
+                        has_orig_audio: bool) -> tuple[bool, str]:
+    """Video stream is COPIED. Only audio is rebuilt. Same container as the input."""
+    sr = _audio_sample_rate(base) if has_orig_audio else 44100
+    fmt = f"aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts=stereo"
+    D = max(0.5, float(clip_dur))
+    fi = _clamp(float(fade_s), 0.0, D / 4.0)
+    fo = _clamp(float(fade_s) * 1.5, 0.0, D / 3.0)
+    fades = ""
+    if fi > 0.05:
+        fades += f",afade=t=in:st=0:d={fi:.2f}"
+    if fo > 0.05:
+        fades += f",afade=t=out:st={max(0.0, D - fo):.2f}:d={fo:.2f}"
+    music_chain = f"[1:a]{fmt},atrim=0:{D:.2f},asetpts=PTS-STARTPTS,volume={gain_db:.2f}dB{fades}[m]"
+
+    use_orig = bool(has_orig_audio and not replace_original)
+    if use_orig and duck:
+        graph = (
+            f"[0:a]{fmt},apad=whole_dur={D:.2f},asplit=2[o1][o2];{music_chain};"
+            f"[m][o2]sidechaincompress=threshold=0.035:ratio=6:attack=15:release=400[md];"
+            f"[o1][md]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.95[aout]"
+        )
+    elif use_orig:
+        graph = (
+            f"[0:a]{fmt},apad=whole_dur={D:.2f}[o1];{music_chain};"
+            f"[o1][m]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.95[aout]"
+        )
+    else:
+        graph = f"{music_chain};[m]alimiter=limit=0.95[aout]"
+
+    ext = Path(out_path).suffix.lower()
+    if ext == ".webm":
+        acodec = ["-c:a", "libopus", "-b:a", "192k"]
+    else:
+        acodec = ["-c:a", "aac", "-b:a", "256k"]
+    cmd = ["ffmpeg", "-y", "-i", str(base)]
+    if loop:
+        cmd += ["-stream_loop", "-1"]
+    cmd += ["-ss", f"{max(0.0, start):.2f}", "-t", f"{D:.2f}", "-i", str(music),
+            "-filter_complex", graph, "-map", "0:v:0", "-map", "[aout]",
+            "-c:v", "copy", *acodec, "-ar", str(sr), "-t", f"{D:.2f}"]
+    if ext in {".mp4", ".mov", ".m4v"}:
+        cmd += ["-movflags", "+faststart"]
+    cmd += [str(out_path)]
+    res = run_cmd(cmd, timeout=900)
+    if res.returncode != 0 or not Path(out_path).exists() or Path(out_path).stat().st_size == 0:
+        Path(out_path).unlink(missing_ok=True)
+        return False, (res.stderr or "")[-1500:] or "FFmpeg could not add the track."
+    return True, "ok"
+
+
+def apply_music_to_clip(clip_rec: dict) -> tuple[dict, str]:
+    """Add / replace the background track on one finished clip. Returns (updated clip record, message)."""
+    ss = st.session_state
+    if not music_ready():
+        return clip_rec, "Skipped (upload a background track first)."
+    cur = clip_rec.get("path") or ""
+    if not cur or not Path(cur).exists():
+        return clip_rec, "Skipped (clip file not found)."
+    if not ffmpeg_ready():
+        return clip_rec, "Skipped (FFmpeg not available)."
+
+    meta = dict(clip_rec.get("meta") or {})
+    last_out = meta.get("music_out_path")
+    pre = meta.get("pre_music_path")
+    note = ""
+    if last_out and cur == last_out and pre and Path(pre).exists():
+        base = pre                                  # re-apply from the clean (no-music) version
+    else:
+        base = cur                                  # fresh clip (or edited after music: mix on top of what is there)
+        if meta.get("music_applied") and last_out and cur != last_out:
+            note = " (clip was edited after the first track; the new track was mixed on top)"
+
+    try:
+        binfo = probe_video(base)
+        clip_dur = max(0.5, float(binfo.get("duration") or 0.5))
+        has_audio = bool(binfo.get("has_audio", True))
+        music = str(ss["music_path"])
+        track_dur = float(probe_video(music).get("duration") or 0.0)
+        if track_dur < 1.0:
+            return clip_rec, "Skipped (the track looks empty or unreadable)."
+
+        replace = bool(ss.get("music_replace_original", False))
+        start, loop = pick_music_start(music, track_dur, clip_dur,
+                                       str(ss.get("music_moment_mode", MUSIC_MOMENT_MODES[0])),
+                                       float(ss.get("music_manual_start", 0.0) or 0.0))
+        sec_len = clip_dur if loop else min(clip_dur, max(0.5, track_dur - start))
+        m_lufs = measure_lufs(music, start, sec_len)
+        o_lufs = measure_lufs(base) if (has_audio and not replace) else None
+        under = float(ss.get("music_under_db", 14.0))
+        target = (o_lufs - under) if o_lufs is not None else -16.0   # no original sound -> normal streaming level
+        gain_db = _clamp(target - m_lufs, -35.0, 15.0) if m_lufs is not None else -6.0
+
+        ws_dir = workspace_dir(ss.get("workspace_key", "default"))
+        ext = Path(base).suffix or ".mp4"
+        out_p = ws_dir / f"{safe_name(Path(base).stem)}_music_{next(tempfile._get_candidate_names())}{ext}"
+        ok, err = mix_music_into_file(
+            base, str(out_p), music, start, clip_dur, loop, gain_db,
+            bool(ss.get("music_duck", True)), float(ss.get("music_fade_s", 1.0)),
+            replace, has_audio,
+        )
+        if not ok:
+            return clip_rec, f"Track not added (your clip was kept safe): {err}"
+        if last_out and last_out != str(out_p) and last_out != pre and Path(last_out).exists() and last_out != base:
+            Path(last_out).unlink(missing_ok=True)     # drop the previous music version, keep the clean one
+
+        meta.update({
+            "music_applied": True,
+            "music_name": ss.get("music_name") or Path(music).name,
+            "music_start": start,
+            "music_looped": bool(loop),
+            "music_gain_db": round(gain_db, 1),
+            "music_out_path": str(out_p),
+            "pre_music_path": pre if (last_out and cur == last_out and pre) else base,
+        })
+        updated = dict(clip_rec)
+        updated["path"] = str(out_p)
+        updated["meta"] = meta
+        how = "looped (track shorter than clip)" if loop else f"moment {start:.1f}s–{start + clip_dur:.1f}s of the track"
+        lvl = f"{gain_db:+.1f} dB" + (f", {under:.0f} dB under the original" if o_lufs is not None else ", standard level")
+        gc.collect()
+        return updated, f"Track added: {how}, level {lvl}{note}."
+    except Exception as exc:
+        return clip_rec, f"Track not added (your clip was kept safe): {exc}"
+
+
+def remove_music_from_clip(clip_rec: dict) -> tuple[dict, str]:
+    meta = dict(clip_rec.get("meta") or {})
+    pre, out = meta.get("pre_music_path"), meta.get("music_out_path")
+    if not meta.get("music_applied"):
+        return clip_rec, "No track on this clip."
+    if not (pre and Path(pre).exists() and out and clip_rec.get("path") == out):
+        return clip_rec, "Cannot remove cleanly (the clip was edited after the track was added)."
+    Path(out).unlink(missing_ok=True)
+    updated = dict(clip_rec)
+    updated["path"] = pre
+    for k in ("music_applied", "music_out_path", "pre_music_path", "music_start", "music_looped", "music_gain_db", "music_name"):
+        meta.pop(k, None)
+    updated["meta"] = meta
+    return updated, "Track removed (original sound restored)."
+
+
+def maybe_apply_music(clip_rec: dict) -> tuple[dict, str]:
+    """Call right after a clip is rendered. Does nothing unless a track is loaded and auto-add is on."""
+    if st.session_state.get("music_auto_apply", True) and music_ready():
+        return apply_music_to_clip(clip_rec)
+    return clip_rec, ""
+
+
+def render_music_panel(prefix: str = "mus", clip_len: float | None = None) -> None:
+    """Upload + settings. Values are stored in session_state (music_*), so every page shares them."""
+    ss = st.session_state
+    st.markdown("#### 🎵 Background Track")
+    st.caption(
+        "Add one track under the video sound. If the track is longer than the clip, the best steady moment is chosen "
+        "automatically; the sound is levelled under the original and ducks when someone speaks. "
+        "The picture is never re-encoded, so video quality, size and format stay exactly the same."
+    )
+    up = st.file_uploader("Upload track (MP3, WAV, M4A, AAC, OGG, FLAC)", type=MUSIC_EXTS, key=f"{prefix}_music_up")
+    if up and st.button("💾 Use this track", key=f"{prefix}_music_save", width="stretch"):
+        try:
+            p = save_upload(up)
+            inf = probe_video(str(p))
+            if not inf.get("has_audio") or float(inf.get("duration") or 0) < 1.0:
+                p.unlink(missing_ok=True)
+                raise ValueError("That file has no readable audio.")
+            ss["music_path"] = str(p)
+            ss["music_name"] = up.name
+            save_workspace_state(checkpoint_label="music_saved")
+            st.success(f"Track saved: {up.name} ({fmt_time(inf['duration'])}).")
+        except Exception as exc:
+            st.error(f"Track error: {exc}")
+
+    if not music_ready():
+        st.info("No track yet. Upload one to enable it before clipping or on clips you already extracted.")
+        return
+
+    track_dur = 0.0
+    try:
+        track_dur = float(probe_video(ss["music_path"]).get("duration") or 0)
+    except Exception:
+        pass
+    h1, h2 = st.columns([3, 1])
+    with h1:
+        st.caption(f"Active track: **{ss.get('music_name') or Path(ss['music_path']).name}** · {fmt_time(track_dur)}")
+    with h2:
+        if st.button("✖ Remove track", key=f"{prefix}_music_clear", width="stretch"):
+            ss["music_path"] = None
+            ss["music_name"] = None
+            save_workspace_state(checkpoint_label="music_cleared")
+            st.rerun()
+    st.audio(ss["music_path"])
+
+    c1, c2 = st.columns(2)
+    with c1:
+        ss["music_under_db"] = float(st.slider(
+            "Track level under the original sound (dB)", 0.0, 30.0, float(ss.get("music_under_db", 14.0)), 1.0,
+            key=f"{prefix}_under", help="Bigger = quieter track. 12–18 dB is a normal background level.",
+        ))
+        ss["music_fade_s"] = float(st.slider(
+            "Fade in / out (seconds)", 0.0, 4.0, float(ss.get("music_fade_s", 1.0)), 0.5, key=f"{prefix}_fade",
+        ))
+        ss["music_duck"] = bool(st.checkbox(
+            "Auto-lower track while the original sound is loud (speech)",
+            value=bool(ss.get("music_duck", True)), key=f"{prefix}_duck",
+        ))
+    with c2:
+        mode = st.radio("Which part of a long track?", MUSIC_MOMENT_MODES,
+                        index=MUSIC_MOMENT_MODES.index(ss.get("music_moment_mode", MUSIC_MOMENT_MODES[0]))
+                        if ss.get("music_moment_mode") in MUSIC_MOMENT_MODES else 0,
+                        key=f"{prefix}_mode")
+        ss["music_moment_mode"] = mode
+        if mode.startswith("Manual"):
+            ss["music_manual_start"] = float(st.number_input(
+                "Start at (seconds in the track)", 0.0, max(0.0, track_dur - 1.0),
+                float(min(ss.get("music_manual_start", 0.0), max(0.0, track_dur - 1.0))), 1.0, key=f"{prefix}_manual",
+            ))
+        ss["music_replace_original"] = bool(st.checkbox(
+            "Replace the original sound (track only)",
+            value=bool(ss.get("music_replace_original", False)), key=f"{prefix}_replace",
+        ))
+        ss["music_auto_apply"] = bool(st.checkbox(
+            "Add automatically to every NEW clip I render",
+            value=bool(ss.get("music_auto_apply", True)), key=f"{prefix}_auto",
+        ))
+
+    if clip_len and track_dur > 0:
+        s, loop = pick_music_start(ss["music_path"], track_dur, float(clip_len),
+                                   ss["music_moment_mode"], float(ss.get("music_manual_start", 0.0)))
+        if loop:
+            st.caption(f"Track is shorter than a {float(clip_len):.0f}s clip → it will loop and fade out at the end.")
+        else:
+            st.caption(f"Moment that will be used for a {float(clip_len):.0f}s clip: **{s:.1f}s → {s + float(clip_len):.1f}s** of the track.")
+        if st.button("▶ Preview that moment", key=f"{prefix}_prev"):
+            try:
+                pv = workspace_dir(ss.get("workspace_key", "default")) / f"musicprev_{next(tempfile._get_candidate_names())}.mp3"
+                dd = float(clip_len) if not loop else min(float(clip_len), track_dur)
+                r = run_cmd(["ffmpeg", "-y", "-ss", f"{s:.2f}", "-t", f"{dd:.2f}", "-i", ss["music_path"],
+                             "-vn", "-c:a", "libmp3lame", "-q:a", "4", str(pv)], timeout=120)
+                if r.returncode == 0 and pv.exists():
+                    ss["music_preview_path"] = str(pv)
+            except Exception:
+                pass
+        pvp = ss.get("music_preview_path")
+        if pvp and Path(pvp).exists():
+            st.audio(pvp)
+
+
+def render_stage7_music() -> None:
+    """Stage 7: add / replace / remove the track on clips that are already extracted."""
+    ss = st.session_state
+    st.subheader("Stage 7 · Add a Track to Clips You Already Extracted")
+    for m in ss.pop("music_msgs", []) or []:
+        st.success(m)
+    clips = ss.get("clips") or []
+    first_len = None
+    if clips and Path(clips[0].get("path", "")).exists():
+        try:
+            first_len = float(probe_video(clips[0]["path"]).get("duration") or 0) or None
+        except Exception:
+            first_len = None
+    render_music_panel("s7", clip_len=first_len)
+    if not clips:
+        st.info("Extract at least one clip first, then add your track here.")
+        return
+    if not music_ready():
+        return
+    opts = ["All extracted clips"] + [f"Clip {i + 1}: {c['name']}" for i, c in enumerate(clips)]
+    pick = st.selectbox("Apply to", opts, key="s7_target")
+    idxs = list(range(len(clips))) if pick == opts[0] else [opts.index(pick) - 1]
+    for i in idxs:
+        meta = clips[i].get("meta") or {}
+        if meta.get("music_applied"):
+            st.caption(f"Clip {i + 1}: has a track ({meta.get('music_name')}, from {float(meta.get('music_start', 0)):.1f}s, "
+                       f"{meta.get('music_gain_db')} dB)")
+    b1, b2 = st.columns(2)
+    msgs: list[str] = []
+    with b1:
+        if st.button("🎵 Add / replace track on selected", type="primary", width="stretch", key="s7_add_btn"):
+            with st.spinner("Adding track (video is copied, only audio is rebuilt)..."):
+                for i in idxs:
+                    ss["clips"][i], msg = apply_music_to_clip(ss["clips"][i])
+                    msgs.append(f"Clip {i + 1}: {msg}")
+            save_workspace_state(checkpoint_label="music_added")
+            ss["music_msgs"] = msgs
+            st.rerun()
+    with b2:
+        if st.button("↩ Remove track from selected", width="stretch", key="s7_rm_btn"):
+            for i in idxs:
+                ss["clips"][i], msg = remove_music_from_clip(ss["clips"][i])
+                msgs.append(f"Clip {i + 1}: {msg}")
+            save_workspace_state(checkpoint_label="music_removed")
+            ss["music_msgs"] = msgs
+            st.rerun()
+# ===================== END BACKGROUND TRACK (MUSIC) =====================
 
 
 def sync_auto_clip_count(source_key: str):
@@ -5063,6 +5484,8 @@ if page == "Campaign & Auto-Clipper":
 
         with st.expander("🎨 Look Studio · logo, hook banner & captions (size, position, bold, colours, preview)", expanded=False):
             render_look_studio("s3")
+        with st.expander("🎵 Background track (added to every clip while rendering)", expanded=False):
+            render_music_panel("s3", clip_len=exact_target_sec)
         q_col1, q_col2, q_col3, q_col4 = st.columns(4)
         with q_col1:
             sharp_res = st.selectbox(
@@ -5260,6 +5683,9 @@ if page == "Campaign & Auto-Clipper":
                         "caption": copy_pack["caption"],
                         "description": copy_pack["description"],
                     }
+                    rec, _mus_msg = maybe_apply_music(rec)
+                    if _mus_msg:
+                        tally_msgs.append(f"Clip {clip_num_global}: {_mus_msg}")
                     rendered_now.append(rec)
                 except Exception as clip_exc:
                     out_file.unlink(missing_ok=True)
@@ -5370,6 +5796,8 @@ elif page == "Manual Clipper (Start → End)":
             add_sub = st.checkbox("Use full-video SRT on this clip (Optional)", value=bool(st.session_state.get("full_srt_cues")), key="ed_add_sub")
             mute_ed = st.checkbox("Stage 6: Mute original video audio", value=bool(st.session_state.get("mute_original_audio", False)), key="ed_mute_orig")
 
+        with st.expander("🎵 Background track", expanded=False):
+            render_music_panel("man", clip_len=max(1.0, float(end) - float(start)))
         if st.button("Render Manual Clip (Start → End)", type="primary", width="stretch", key="ed_render_btn"):
             if end <= start:
                 st.error("End timestamp must be greater than start timestamp.")
@@ -5471,7 +5899,12 @@ elif page == "Manual Clipper (Start → End)":
                     })
                     save_workspace_state(checkpoint_label="manual_clip_rendered")
                     st.success("Manual clip rendered and saved.")
-                    st.video(str(out))
+                    _i_new = len(st.session_state.clips) - 1
+                    st.session_state.clips[_i_new], _mm = maybe_apply_music(st.session_state.clips[_i_new])
+                    save_workspace_state(checkpoint_label="manual_clip_music")
+                    if _mm:
+                        st.info(_mm)
+                    st.video(st.session_state.clips[_i_new]["path"])
                 except Exception as exc:
                     st.error(f"Render error: {exc}")
 
@@ -5912,3 +6345,6 @@ if page == "Videos Extracted":
                 label="🔊 Preview Voiceover Readout",
                 uid="stage6_s6_vo",
             )
+
+    st.divider()
+    render_stage7_music()
