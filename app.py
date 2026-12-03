@@ -655,6 +655,8 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
     payload["custom_looks"] = custom if isinstance(custom, dict) else {}
     for k in MUSIC_STATE_KEYS:
         payload[k] = st.session_state.get(k, MUSIC_DEFAULTS[k])
+    for k in PRESET_STATE_KEYS:
+        payload[k] = st.session_state.get(k, PRESET_DEFAULTS[k])
     return payload
 
 
@@ -1539,7 +1541,7 @@ def pick_good_hook(
     custom_hook: str = "",
     force_custom: bool = False,
 ) -> str:
-    clean_custom = normalize_english_subtitle_text(custom_hook)[:48]
+    clean_custom = normalize_english_subtitle_text(custom_hook)[:64]
     if force_custom and clean_custom:
         return clean_custom
 
@@ -2696,6 +2698,8 @@ def build_clips_manifest_text(clips: list[dict], project_name: str) -> str:
             lines.append(f"[Instagram]\n{cl['instagram']}")
         if cl.get("facebook"):
             lines.append(f"[Facebook]\n{cl['facebook']}")
+        if cl.get("x"):
+            lines.append(f"[X]\n{cl['x']}")
     return "\n".join(lines)
 
 
@@ -3127,7 +3131,7 @@ def logo_geometry(out_w: int, mode: str, position: str, clip_dur: float) -> tupl
 
 
 def _ass_safe_text(value: str) -> str:
-    clean = normalize_english_subtitle_text(value)
+    clean = sfw_text(normalize_english_subtitle_text(value))
     return clean.replace("{", "(").replace("}", ")").replace("\\", "")
 
 
@@ -3280,7 +3284,7 @@ def _drawtext_subtitle_filters(
         c_start, c_end, c_text = cue[:3]
         c_a = max(0.0, min(clip_duration, float(c_start)))
         c_b = max(c_a + 0.15, min(clip_duration, float(c_end)))
-        shown = " ".join(str(c_text).splitlines())
+        shown = sfw_text(" ".join(str(c_text).splitlines()))
         if style_val("caption_uppercase"):
             shown = shown.upper()
         lines_list = wrap_text_lines(shown, max_chars=26, max_lines=2, ascii_only=ascii_only)
@@ -3326,7 +3330,7 @@ def append_overlays_and_subs(
     srt_file: Path | None = None
 
     # ---- hook banner: uses ONLY the hook_* settings (never the caption look) ----
-    hook_src = str(hook_banner_text or "")
+    hook_src = sfw_text(str(hook_banner_text or ""))
     if style_val("hook_uppercase"):
         hook_src = hook_src.upper()
     hook_px0 = hook_metrics(out_w, out_h)[0]
@@ -3368,6 +3372,11 @@ def append_overlays_and_subs(
         )
         graph.append(f"[{current}][logo]overlay={lxy}:format=auto{lena}[vlogo]")
         current = "vlogo"
+
+    _wm_f = text_watermark_filter(out_w, out_h, temp_text_files)
+    if _wm_f:
+        graph.append(f"[{current}]{_wm_f}[vwm]")
+        current = "vwm"
 
     if cues:
         if srt_output_path:
@@ -4175,6 +4184,8 @@ def init_state():
         defaults.setdefault(k, v)
     for k, v in MUSIC_DEFAULTS.items():
         defaults.setdefault(k, v)
+    for k, v in PRESET_DEFAULTS.items():
+        defaults.setdefault(k, v)
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
@@ -4519,7 +4530,14 @@ MUSIC_DEFAULTS = {
     "music_manual_start": 0.0,
     "music_auto_apply": True,        # add the track automatically to every newly rendered clip
     "music_replace_original": False, # True = drop the original sound, track only
+    "music_normalize_voice": False,  # level the voice first so dialogue sits clearly (peaks about -3 dB)
+    "music_mix_preset": "Balanced · music 14 dB under the original",
 }
+MUSIC_MIX_PRESETS = [
+    ("Balanced · music 14 dB under the original", 14.0, False),
+    ("Podcast clarity · voice normalised, music about 22 dB under", 22.0, True),
+    ("Custom (use the sliders)", None, None),
+]
 MUSIC_MOMENT_MODES = ["Auto (best moment)", "Manual start"]
 MUSIC_STATE_KEYS = list(MUSIC_DEFAULTS.keys())
 MUSIC_EXTS = ["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus"]
@@ -4616,7 +4634,7 @@ def _clamp(v: float, a: float, b: float) -> float:
 
 def mix_music_into_file(base: str, out_path: str, music: str, start: float, clip_dur: float, loop: bool,
                         gain_db: float, duck: bool, fade_s: float, replace_original: bool,
-                        has_orig_audio: bool) -> tuple[bool, str]:
+                        has_orig_audio: bool, normalize_voice: bool = False) -> tuple[bool, str]:
     """Video stream is COPIED. Only audio is rebuilt. Same container as the input."""
     sr = _audio_sample_rate(base) if has_orig_audio else 44100
     fmt = f"aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts=stereo"
@@ -4631,15 +4649,16 @@ def mix_music_into_file(base: str, out_path: str, music: str, start: float, clip
     music_chain = f"[1:a]{fmt},atrim=0:{D:.2f},asetpts=PTS-STARTPTS,volume={gain_db:.2f}dB{fades}[m]"
 
     use_orig = bool(has_orig_audio and not replace_original)
+    vn = "loudnorm=I=-16:TP=-3:LRA=9," if (normalize_voice and use_orig) else ""   # voice peaks stay under -3 dB
     if use_orig and duck:
         graph = (
-            f"[0:a]{fmt},apad=whole_dur={D:.2f},asplit=2[o1][o2];{music_chain};"
+            f"[0:a]{vn}{fmt},apad=whole_dur={D:.2f},asplit=2[o1][o2];{music_chain};"
             f"[m][o2]sidechaincompress=threshold=0.035:ratio=6:attack=15:release=400[md];"
             f"[o1][md]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.95[aout]"
         )
     elif use_orig:
         graph = (
-            f"[0:a]{fmt},apad=whole_dur={D:.2f}[o1];{music_chain};"
+            f"[0:a]{vn}{fmt},apad=whole_dur={D:.2f}[o1];{music_chain};"
             f"[o1][m]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.95[aout]"
         )
     else:
@@ -4703,7 +4722,10 @@ def apply_music_to_clip(clip_rec: dict) -> tuple[dict, str]:
                                        float(ss.get("music_manual_start", 0.0) or 0.0))
         sec_len = clip_dur if loop else min(clip_dur, max(0.5, track_dur - start))
         m_lufs = measure_lufs(music, start, sec_len)
+        norm_voice = bool(ss.get("music_normalize_voice", False)) and has_audio and not replace
         o_lufs = measure_lufs(base) if (has_audio and not replace) else None
+        if norm_voice:
+            o_lufs = -16.0                                   # voice is levelled to about -16 LUFS first
         under = float(ss.get("music_under_db", 14.0))
         target = (o_lufs - under) if o_lufs is not None else -16.0   # no original sound -> normal streaming level
         gain_db = _clamp(target - m_lufs, -35.0, 15.0) if m_lufs is not None else -6.0
@@ -4714,7 +4736,7 @@ def apply_music_to_clip(clip_rec: dict) -> tuple[dict, str]:
         ok, err = mix_music_into_file(
             base, str(out_p), music, start, clip_dur, loop, gain_db,
             bool(ss.get("music_duck", True)), float(ss.get("music_fade_s", 1.0)),
-            replace, has_audio,
+            replace, has_audio, norm_voice,
         )
         if not ok:
             return clip_rec, f"Track not added (your clip was kept safe): {err}"
@@ -4727,6 +4749,8 @@ def apply_music_to_clip(clip_rec: dict) -> tuple[dict, str]:
             "music_start": start,
             "music_looped": bool(loop),
             "music_gain_db": round(gain_db, 1),
+            "music_under_db": under if (o_lufs is not None) else None,
+            "voice_normalized": bool(norm_voice),
             "music_out_path": str(out_p),
             "pre_music_path": pre if (last_out and cur == last_out and pre) else base,
         })
@@ -4751,7 +4775,7 @@ def remove_music_from_clip(clip_rec: dict) -> tuple[dict, str]:
     Path(out).unlink(missing_ok=True)
     updated = dict(clip_rec)
     updated["path"] = pre
-    for k in ("music_applied", "music_out_path", "pre_music_path", "music_start", "music_looped", "music_gain_db", "music_name"):
+    for k in ("music_applied", "music_out_path", "pre_music_path", "music_start", "music_looped", "music_gain_db", "music_name", "music_under_db", "voice_normalized"):
         meta.pop(k, None)
     updated["meta"] = meta
     return updated, "Track removed (original sound restored)."
@@ -4762,6 +4786,16 @@ def maybe_apply_music(clip_rec: dict) -> tuple[dict, str]:
     if st.session_state.get("music_auto_apply", True) and music_ready():
         return apply_music_to_clip(clip_rec)
     return clip_rec, ""
+
+
+def _cb_music_preset(prefix: str) -> None:
+    ss = st.session_state
+    name = ss.get(f"{prefix}_mixpreset")
+    ss["music_mix_preset"] = name
+    p = next((x for x in MUSIC_MIX_PRESETS if x[0] == name), None)
+    if p and p[1] is not None:
+        ss["music_under_db"], ss["music_normalize_voice"], ss["music_duck"] = p[1], p[2], True
+        ss[f"{prefix}_under"], ss[f"{prefix}_norm"], ss[f"{prefix}_duck"] = p[1], p[2], True
 
 
 def render_music_panel(prefix: str = "mus", clip_len: float | None = None) -> None:
@@ -4808,6 +4842,11 @@ def render_music_panel(prefix: str = "mus", clip_len: float | None = None) -> No
             st.rerun()
     st.audio(ss["music_path"])
 
+    names_mp = [p[0] for p in MUSIC_MIX_PRESETS]
+    cur_mp = ss.get("music_mix_preset") if ss.get("music_mix_preset") in names_mp else names_mp[0]
+    st.selectbox("Mix preset", names_mp, index=names_mp.index(cur_mp), key=f"{prefix}_mixpreset",
+                 on_change=_cb_music_preset, args=(prefix,),
+                 help="Podcast clarity: the voice is levelled first and the track sits far under it.")
     c1, c2 = st.columns(2)
     with c1:
         ss["music_under_db"] = float(st.slider(
@@ -4820,6 +4859,10 @@ def render_music_panel(prefix: str = "mus", clip_len: float | None = None) -> No
         ss["music_duck"] = bool(st.checkbox(
             "Auto-lower track while the original sound is loud (speech)",
             value=bool(ss.get("music_duck", True)), key=f"{prefix}_duck",
+        ))
+        ss["music_normalize_voice"] = bool(st.checkbox(
+            "Normalise the voice first (clear dialogue)",
+            value=bool(ss.get("music_normalize_voice", False)), key=f"{prefix}_norm",
         ))
     with c2:
         mode = st.radio("Which part of a long track?", MUSIC_MOMENT_MODES,
@@ -5016,6 +5059,463 @@ def render_import_clips_panel() -> None:
                 ss["imp_ctr"] = ctr + 1      # fresh uploaders, so a second click can't import the same files twice
                 st.rerun()
 # ===================== END IMPORT DOWNLOADED CLIPS =====================
+
+
+# ======================= CAMPAIGN PRESETS (hooks · captions · text watermark · safe text · QA) =======================
+HOOK_TEMPLATES = [
+    # (menu name, on-screen label, opening line, audience)
+    ("Fitness & Discipline (SFW)", "🦐⭐ Fitness", "Her daily routine is stricter than most pro athletes.", "SFW"),
+    ("Behind the Scenes (SFW)", "👀🎬 Behind The Scenes", "What nobody sees before the cameras even roll.", "SFW"),
+    ("Mindset & Hustle (SFW)", "⚡🧠 Real Talk", "The rule that changed how she handles pressure.", "SFW"),
+    ("Bold Confession / Spicier (X · Unfiltered)", "🔥👀 No Filter", "She said the quiet part out loud on camera.", "X"),
+    ("Story / Twist (Both)", "🚨🤯 Wait For It", "It started normal, then took a sharp turn.", "Both"),
+]
+HOOK_CUSTOM = "✍️ Custom (type my own)"
+HOOK_USE_MODES = ["On-screen label", "Opening line"]
+
+CAPTION_TEMPLATES = [
+    ("1 · Fitness / Routine angle",
+     "{guest} has a CRAZY fitness routine 👀🔥 Full episode on {show}. Tap {ig} for more.",
+     "{guest} has a CRAZY fitness routine 👀🔥 Full conversation on {show} via {x}"),
+    ("2 · Curiosity / Story angle",
+     "{guest} didn't hold back about what goes on behind the scenes 👀✨ Catch more on {show} — {ig} for more.",
+     "{guest} didn't hold back about what goes on behind the scenes 👀🔥 Watch the full episode of {show} via {x}"),
+    ("3 · Punchy / Bold angle",
+     "{guest} brings serious energy on {show} 🔥⚡ More moments with {ig} for more.",
+     "{guest} brings serious energy on {show} 🔥⚡ Full episode via {x}"),
+    ("4 · Mindset / Lesson angle",
+     "{guest} shares a mindset shift you won't forget 🧠🔥 Hear the rest on {show} — {ig} for more.",
+     "{guest} shares a mindset shift you won't forget 🧠🔥 Tune in to {show} via {x}"),
+    ("5 · Spicier / Unfiltered angle (IG stays SFW)",
+     "{guest} gets real about the industry on {show} 👀🔥 More clips from {ig} for more.",
+     "{guest} goes unfiltered on the industry on {show} 🔥👀 Full clip via {x}"),
+]
+CAPTION_CUSTOM = "✍️ Custom (write my own)"
+
+WM_TEXT_POSITIONS = ["Bottom centre (clears app buttons)", "Bottom left", "Bottom right", "Top centre"]
+EDIT_VERSIONS = ["Instagram · SFW (censor explicit words on screen)", "X · Full (no censoring)"]
+
+PRESET_DEFAULTS = {
+    "wm_text_enabled": False,
+    "wm_text": "",
+    "wm_text_opacity": 35,
+    "wm_text_size": 22,
+    "wm_text_pos": WM_TEXT_POSITIONS[0],
+    "wm_text_strip_at": True,
+    "edit_version": EDIT_VERSIONS[1],
+    "sfw_censor": False,
+    "sfw_extra_words": "",
+    "cp_guest": "",
+    "cp_show": "The Apollo Show",
+    "cp_ig_handle": "@mumwhisperer",
+    "cp_x_handle": "@theapolloshowx",
+}
+PRESET_STATE_KEYS = list(PRESET_DEFAULTS.keys())
+STATE_FIELDS += PRESET_STATE_KEYS
+
+SFW_STEMS = ["fuck", "shit", "bitch", "dick", "cock", "pussy", "porn", "sex", "nude", "naked", "tits", "boob",
+             "slut", "whore", "orgasm", "blowjob", "horny", "nsfw", "bastard"]
+SFW_EXACT = ["cum", "anal", "ass", "tit"]
+IG_BANNED = ["follow", "link", "visit", "bio", "onlyfans"]
+
+
+def sfw_censor_text(text: str, extra: str = "") -> str:
+    """f*** / s*x style masking so Instagram's on-screen text scanner does not flag the clip."""
+    pats = [r"\b(?:" + "|".join(SFW_STEMS) + r")\w*", r"\b(?:" + "|".join(SFW_EXACT) + r")\b"]
+    extras = [re.escape(w.strip()) for w in re.split(r"[,\n]+", extra or "") if w.strip()]
+    if extras:
+        pats.append(r"\b(?:" + "|".join(extras) + r")\b")
+    rx = re.compile("|".join(pats), re.I)
+
+    def _mask(m):
+        w = m.group(0)
+        n = len(w)
+        if n <= 2:
+            return w[0] + "*" * (n - 1)
+        if n == 3:
+            return w[0] + "*" + w[-1]
+        return w[0] + "*" * (n - 1)
+
+    return rx.sub(_mask, str(text or ""))
+
+
+def sfw_text(text: str) -> str:
+    ss = st.session_state
+    if ss.get("sfw_censor"):
+        return sfw_censor_text(text, str(ss.get("sfw_extra_words") or ""))
+    return text
+
+
+def hook_banner_seconds(scope: str | None) -> float:
+    s = str(scope or "")
+    if s.startswith("3-Second"):
+        return 3.0
+    if s.startswith("8-Second"):
+        return 8.0
+    return 9999.0
+
+
+def _wm_clean_text() -> str:
+    ss = st.session_state
+    txt = normalize_english_subtitle_text(str(ss.get("wm_text") or ""), ascii_only=True)
+    if ss.get("wm_text_strip_at", True):
+        txt = txt.replace("@", "")
+    return txt.strip()
+
+
+def text_watermark_filter(out_w: int, out_h: int, temp_files: list) -> str | None:
+    """drawtext filter for the plain-text watermark (e.g. mumwhisperer, no @, 35% opacity, small, near the bottom)."""
+    ss = st.session_state
+    if not ss.get("wm_text_enabled"):
+        return None
+    txt = _wm_clean_text()
+    if not txt:
+        return None
+    scale = max(0.75, min(2.0, float(out_h) / 1280.0))
+    px = max(12, min(80, int(round(float(ss.get("wm_text_size", 22)) * scale))))
+    op = max(0.05, min(1.0, float(ss.get("wm_text_opacity", 35)) / 100.0))
+    margin = int(round(140 * scale))                 # clears the short-form app buttons / caption area
+    pos = str(ss.get("wm_text_pos") or WM_TEXT_POSITIONS[0])
+    if pos.startswith("Bottom left"):
+        x, y = "w*0.05", f"h-th-{margin}"
+    elif pos.startswith("Bottom right"):
+        x, y = "w-text_w-w*0.05", f"h-th-{margin}"
+    elif pos.startswith("Top"):
+        x, y = "(w-text_w)/2", f"h*0.05"
+    else:
+        x, y = "(w-text_w)/2", f"h-th-{margin}"
+    tp = WORK_DIR / f"wm_{next(tempfile._get_candidate_names())}.txt"
+    tp.write_text(txt, encoding="utf-8")
+    temp_files.append(tp)
+    font = find_system_font(bold=False)
+    font_opt = f":fontfile='{font}'" if font else ""
+    return (
+        f"drawtext=textfile='{escape_ffmpeg_path(tp)}'{font_opt}:fontcolor=white@{op:.2f}:fontsize={px}:"
+        f"x={x}:y={y}:shadowcolor=black@{op * 0.6:.2f}:shadowx=1:shadowy=1"
+    )
+
+
+def stamp_text_watermark_onto_clip(clip_rec: dict) -> tuple[dict, str]:
+    """Add the text watermark to a clip that already exists (video is re-encoded once at very high quality)."""
+    ss = st.session_state
+    src = clip_rec.get("path") or ""
+    if not src or not Path(src).exists():
+        return clip_rec, "Skipped (clip file not found)."
+    meta = dict(clip_rec.get("meta") or {})
+    cur_txt = _wm_clean_text() if ss.get("wm_text_enabled") else ""
+    if not cur_txt:
+        return clip_rec, "Skipped (turn on the text watermark and type the text first)."
+    if meta.get("wm_text") == cur_txt:
+        return clip_rec, "Already has this text watermark."
+    try:
+        info = probe_video(src)
+        w, h = int(info.get("width") or 720), int(info.get("height") or 1280)
+    except Exception:
+        w, h = 720, 1280
+    tmp: list = []
+    out = workspace_dir(ss.get("workspace_key", "default")) / f"{safe_name(Path(src).stem)}_wm_{next(tempfile._get_candidate_names())}{Path(src).suffix or '.mp4'}"
+    try:
+        vf = text_watermark_filter(w, h, tmp)
+        res = run_cmd([
+            "ffmpeg", "-y", "-i", src, "-vf", vf, "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-movflags", "+faststart", str(out),
+        ], timeout=900)
+        if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            out.unlink(missing_ok=True)
+            return clip_rec, "Watermark failed (clip kept safe): " + (res.stderr or "")[-600:]
+    finally:
+        for t in tmp:
+            Path(t).unlink(missing_ok=True)
+    updated = dict(clip_rec)
+    updated["path"] = str(out)
+    meta["wm_text"] = cur_txt
+    meta["wm_opacity"] = int(ss.get("wm_text_opacity", 35))
+    updated["meta"] = meta
+    return updated, f"Text watermark “{cur_txt}” added."
+
+
+def snapshot_preset_meta() -> dict:
+    """Remember which look settings a clip was rendered with (used by the QA checklist)."""
+    ss = st.session_state
+    return {
+        "wm_text": _wm_clean_text() if ss.get("wm_text_enabled") else "",
+        "wm_opacity": int(ss.get("wm_text_opacity", 35)),
+        "sfw_censor": bool(ss.get("sfw_censor")),
+        "edit_version": ss.get("edit_version"),
+        "hook_seconds": hook_banner_seconds(ss.get("hook_banner_scope")),
+    }
+
+
+# ---- hook templates ----
+def _fit_hook(text: str, limit: int = 64) -> str:
+    t = normalize_english_subtitle_text(text)
+    if len(t) <= limit:
+        return t.rstrip(" .,;:-")
+    cut = t[:limit].rsplit(" ", 1)[0]
+    return cut.rstrip(" .,;:-")
+
+
+def _cb_apply_hook(prefix: str) -> None:
+    ss = st.session_state
+    choice = ss.get(f"{prefix}_hook_sel")
+    if choice == HOOK_CUSTOM:
+        text = _fit_hook(str(ss.get(f"{prefix}_hook_custom") or ""))
+    else:
+        tpl = next((t for t in HOOK_TEMPLATES if t[0] == choice), HOOK_TEMPLATES[0])
+        use = ss.get(f"{prefix}_hook_use", HOOK_USE_MODES[0])
+        text = _fit_hook(tpl[1] if use == HOOK_USE_MODES[0] else tpl[2])
+    if not text:
+        return
+    ss["custom_hook_fallback"] = text
+    ss["force_custom_hook"] = True
+    if ss.get(f"{prefix}_hook_3s", True):
+        ss["hook_banner_scope"] = "3-Second Hook Banner (0–3s)"
+    ss["preset_hook_msg"] = f"Hook set to “{text}” for every new clip."
+
+
+def _cb_edit_version(prefix: str) -> None:
+    ss = st.session_state
+    v = ss.get(f"{prefix}_edit_version", EDIT_VERSIONS[1])
+    ss["edit_version"] = v
+    ss["sfw_censor"] = str(v).startswith("Instagram")
+
+
+def _cb_podcast_mix() -> None:
+    ss = st.session_state
+    ss["music_mix_preset"] = MUSIC_MIX_PRESETS[1][0]
+    ss["music_under_db"] = MUSIC_MIX_PRESETS[1][1]
+    ss["music_normalize_voice"] = MUSIC_MIX_PRESETS[1][2]
+    ss["music_duck"] = True
+    for k in [k for k in list(ss.keys()) if str(k).endswith(("_under", "_norm", "_mixpreset", "_duck"))]:
+        ss.pop(k, None)
+
+
+def render_presets_studio(prefix: str = "ps") -> None:
+    """Ready-made campaign choices. Every one can be replaced by your own text."""
+    ss = st.session_state
+    st.markdown("#### 🧩 Quick Presets")
+    st.caption("Pick a ready-made example whenever you need one, or choose **Custom** and type your own.")
+    msg = ss.pop("preset_hook_msg", None)
+    if msg:
+        st.success(msg)
+    t_hook, t_wm, t_safe, t_names = st.tabs(["🪝 Hooks (first 3 seconds)", "💧 Text watermark", "🛡️ Instagram-safe text", "🏷️ Names & handles"])
+
+    with t_hook:
+        names = [t[0] for t in HOOK_TEMPLATES] + [HOOK_CUSTOM]
+        st.selectbox("Hook idea", names, key=f"{prefix}_hook_sel")
+        sel = ss.get(f"{prefix}_hook_sel", names[0])
+        if sel == HOOK_CUSTOM:
+            st.text_input("Your own hook text", key=f"{prefix}_hook_custom", max_chars=64,
+                          placeholder="e.g. Her 5 AM rule is WILD")
+            preview = _fit_hook(str(ss.get(f"{prefix}_hook_custom") or ""))
+        else:
+            tpl = next(t for t in HOOK_TEMPLATES if t[0] == sel)
+            st.radio("Use as the on-screen hook", HOOK_USE_MODES, horizontal=True, key=f"{prefix}_hook_use")
+            st.caption(f"Audience: **{tpl[3]}** · Label: `{tpl[1]}` · Opening line (say / cut to this): “{tpl[2]}”")
+            use = ss.get(f"{prefix}_hook_use", HOOK_USE_MODES[0])
+            preview = _fit_hook(tpl[1] if use == HOOK_USE_MODES[0] else tpl[2])
+        st.checkbox("Show the hook only in the first 3 seconds", value=True, key=f"{prefix}_hook_3s")
+        st.caption(f"On screen it will read: **{preview or '—'}**  (emoji cannot be drawn by the video font, so only the words are shown)")
+        st.button("✅ Use this hook for new clips", key=f"{prefix}_hook_apply", type="primary",
+                  on_click=_cb_apply_hook, args=(prefix,), disabled=not preview, width="stretch")
+        st.caption("Tip: keep the hook banner clean and punchy for the first 3–8 seconds. Colours, size and opacity: Look Studio.")
+
+    with t_wm:
+        ss["wm_text_enabled"] = bool(st.checkbox("Add a text watermark to rendered clips",
+                                                 value=bool(ss.get("wm_text_enabled")), key=f"{prefix}_wm_on"))
+        ss["wm_text"] = st.text_input("Watermark text", value=str(ss.get("wm_text") or ""), key=f"{prefix}_wm_text",
+                                      placeholder="mumwhisperer", max_chars=40)
+        ss["wm_text_strip_at"] = bool(st.checkbox("Remove any @ from the text (Instagram flags @ watermarks)",
+                                                  value=bool(ss.get("wm_text_strip_at", True)), key=f"{prefix}_wm_at"))
+        w1, w2 = st.columns(2)
+        with w1:
+            ss["wm_text_opacity"] = int(st.slider("Opacity (%)", 5, 100, int(ss.get("wm_text_opacity", 35)), 5, key=f"{prefix}_wm_op"))
+            ss["wm_text_size"] = int(st.slider("Size", 12, 48, int(ss.get("wm_text_size", 22)), 1, key=f"{prefix}_wm_size"))
+        with w2:
+            cur = ss.get("wm_text_pos") if ss.get("wm_text_pos") in WM_TEXT_POSITIONS else WM_TEXT_POSITIONS[0]
+            ss["wm_text_pos"] = st.selectbox("Position", WM_TEXT_POSITIONS, index=WM_TEXT_POSITIONS.index(cur), key=f"{prefix}_wm_pos")
+        shown = _wm_clean_text()
+        st.caption(f"Will read: **{shown or '—'}** · {ss['wm_text_opacity']}% opacity · small · near the bottom (above the caption area).")
+        if "@" in str(ss.get("wm_text") or "") and not ss.get("wm_text_strip_at", True):
+            st.warning("Your watermark contains @. Instagram can treat that as a reposted/unoriginal-content signal.")
+
+    with t_safe:
+        st.radio("Edit version", EDIT_VERSIONS,
+                 index=EDIT_VERSIONS.index(ss.get("edit_version")) if ss.get("edit_version") in EDIT_VERSIONS else 1,
+                 key=f"{prefix}_edit_version", on_change=_cb_edit_version, args=(prefix,))
+        ss["sfw_extra_words"] = st.text_input("Extra words to mask (comma separated, optional)",
+                                              value=str(ss.get("sfw_extra_words") or ""), key=f"{prefix}_sfw_extra")
+        sample = sfw_censor_text("what the fuck, sex and porn", ss["sfw_extra_words"])
+        st.caption(f"Masking is {'ON' if ss.get('sfw_censor') else 'OFF'} for on-screen captions and the hook. Example: “{sample}”.")
+        st.caption("The spoken audio is not changed. Re-render clips after switching versions: SFW master for Instagram, full cut for X.")
+
+    with t_names:
+        n1, n2 = st.columns(2)
+        with n1:
+            ss["cp_guest"] = st.text_input("Guest name", value=str(ss.get("cp_guest") or ""), key=f"{prefix}_guest", placeholder="e.g. Sarah Arabic")
+            ss["cp_show"] = st.text_input("Show name", value=str(ss.get("cp_show") or ""), key=f"{prefix}_show")
+        with n2:
+            ss["cp_ig_handle"] = st.text_input("Instagram tag (captions)", value=str(ss.get("cp_ig_handle") or ""), key=f"{prefix}_ig")
+            ss["cp_x_handle"] = st.text_input("X (Twitter) tag (captions)", value=str(ss.get("cp_x_handle") or ""), key=f"{prefix}_xh")
+        st.caption("Used by the caption options and the QA checklist on **Videos Extracted**.")
+
+    b1, b2 = st.columns([1, 1])
+    with b1:
+        st.button("🎚️ Use podcast mix (voice normalised, music far under)", key=f"{prefix}_podmix",
+                  on_click=_cb_podcast_mix, width="stretch")
+    with b2:
+        st.caption("Sets the background-track level for talk content. Fine-tune in the 🎵 panel.")
+
+
+# ---- caption options (Instagram + X) ----
+def caption_banned_hits(text: str) -> list[str]:
+    hits = re.findall(r"\b(" + "|".join(IG_BANNED) + r")\w*", str(text or ""), flags=re.I)
+    explicit = re.findall(r"\b(?:" + "|".join(SFW_STEMS) + r")\w*", str(text or ""), flags=re.I)
+    return sorted({h.lower() for h in hits} | {e.lower() for e in explicit})
+
+
+def fill_caption(tpl: str) -> str:
+    ss = st.session_state
+    guest = str(ss.get("cp_guest") or "").strip() or "[Guest Name]"
+    return (tpl.replace("{guest}", guest).replace("{show}", str(ss.get("cp_show") or "The Apollo Show"))
+               .replace("{ig}", str(ss.get("cp_ig_handle") or "")).replace("{x}", str(ss.get("cp_x_handle") or "")))
+
+
+def render_caption_options_panel() -> None:
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    with st.expander("✍️ Caption options for Instagram & X (5 ready-made angles or your own)", expanded=False):
+        for m in ss.pop("cap_opt_msgs", []) or []:
+            st.success(m)
+        st.caption("Instagram copy avoids follow / link / visit / bio and tags only the Instagram account; "
+                   "X copy tags only the X account. Pick an angle, or choose Custom and write your own.")
+        st.caption(
+            f"Guest: **{ss.get('cp_guest') or '— not set —'}** · Show: **{ss.get('cp_show') or '—'}** · "
+            f"IG tag: **{ss.get('cp_ig_handle') or '—'}** · X tag: **{ss.get('cp_x_handle') or '—'}** "
+            "(change them in Quick Presets → Names & handles)"
+        )
+        names = [t[0] for t in CAPTION_TEMPLATES] + [CAPTION_CUSTOM]
+        pick = st.selectbox("Caption option", names, key="capopt_pick")
+        if pick == CAPTION_CUSTOM:
+            ig_default, x_default = "", ""
+        else:
+            tpl = next(t for t in CAPTION_TEMPLATES if t[0] == pick)
+            ig_default, x_default = fill_caption(tpl[1]), fill_caption(tpl[2])
+        sig = f"{pick}|{ss.get('cp_guest')}|{ss.get('cp_show')}|{ss.get('cp_ig_handle')}|{ss.get('cp_x_handle')}"
+        sig = re.sub(r"[^A-Za-z0-9]", "", sig)[:80] + str(abs(hash(sig)) % 100000)
+        ig_txt = st.text_area("Instagram caption (you can edit it)", value=ig_default, height=100, key=f"capopt_ig_{sig}")
+        x_txt = st.text_area("X (Twitter) caption (you can edit it)", value=x_default, height=100, key=f"capopt_x_{sig}")
+        bad = caption_banned_hits(ig_txt)
+        if bad:
+            st.warning("Instagram caption contains risky word(s): " + ", ".join(bad))
+        if str(ss.get("cp_x_handle") or "").strip() and str(ss["cp_x_handle"]).lower() in ig_txt.lower():
+            st.warning("Do not put the X account tag on Instagram.")
+        if "[Guest Name]" in ig_txt or "[Guest Name]" in x_txt:
+            st.info("Type the guest name above to replace [Guest Name].")
+        if not clips:
+            st.caption("Extract or import a clip first, then apply the captions to it.")
+            return
+        opts = ["All extracted clips"] + [f"Clip {i + 1}: {c['name']}" for i, c in enumerate(clips)]
+        tgt = st.selectbox("Apply to", opts, key="capopt_target")
+        idxs = list(range(len(clips))) if tgt == opts[0] else [opts.index(tgt) - 1]
+        if st.button("📌 Apply to Instagram + X tabs", type="primary", width="stretch", key="capopt_apply",
+                     disabled=not (ig_txt.strip() or x_txt.strip())):
+            for i in idxs:
+                if ig_txt.strip():
+                    ss["clips"][i]["instagram"] = ig_txt.strip()
+                    ss["clips"][i]["caption"] = ig_txt.strip()
+                    ss.pop(f"ig_area_{i}", None)
+                if x_txt.strip():
+                    ss["clips"][i]["x"] = x_txt.strip()
+                    ss.pop(f"x_area_{i}", None)
+            save_workspace_state(checkpoint_label="caption_option_applied")
+            ss["cap_opt_msgs"] = [f"Applied to {len(idxs)} clip(s). Check the Instagram and X tabs."]
+            st.rerun()
+
+
+# ---- pre-upload QA ----
+def qa_for_clip(cl: dict, platform: str) -> list[tuple[str, str]]:
+    """[(status, text)]  status: ok / warn / info"""
+    ss = st.session_state
+    meta = cl.get("meta") or {}
+    out: list[tuple[str, str]] = []
+    secs = meta.get("hook_seconds")
+    if meta.get("hook"):
+        if secs is None:
+            out.append(("info", f"Hook text on screen: “{meta.get('hook')}”."))
+        elif float(secs) <= 8.0:
+            out.append(("ok", f"Hook text “{meta.get('hook')}” shows in the first {float(secs):.0f}s."))
+        else:
+            out.append(("warn", f"Hook text “{meta.get('hook')}” stays on the whole clip; the brief wants a short opening hook."))
+    else:
+        out.append(("warn", "No hook text recorded for this clip (imported or manual clip without a hook)."))
+    wm = meta.get("wm_text")
+    if wm:
+        ok = "@" not in wm and 25 <= int(meta.get("wm_opacity", 0)) <= 45
+        out.append(("ok" if ok else "warn", f"Watermark text “{wm}” at {meta.get('wm_opacity')}% opacity" + ("" if ok else " (aim: no @, about 35%)") + "."))
+    else:
+        out.append(("warn", "No text watermark on this clip. Turn it on in Quick Presets and re-render, or stamp it below."))
+    if meta.get("music_applied"):
+        under = meta.get("music_under_db")
+        if under is None:
+            out.append(("info", "Background track added."))
+        elif 18 <= float(under) <= 26:
+            out.append(("ok", f"Music sits about {float(under):.0f} dB under the dialogue" + (" with the voice normalised." if meta.get("voice_normalized") else ".")))
+        else:
+            out.append(("warn", f"Music is {float(under):.0f} dB under the dialogue; for talk content about 20–25 dB keeps the voice clear."))
+    else:
+        out.append(("info", "No background track on this clip (fine if the brief does not need one)."))
+    guest = str(ss.get("cp_guest") or "").strip()
+    show = str(ss.get("cp_show") or "").strip()
+    ig_h = str(ss.get("cp_ig_handle") or "").strip()
+    x_h = str(ss.get("cp_x_handle") or "").strip()
+    if platform == "Instagram":
+        t = str(cl.get("instagram") or "")
+        miss = [n for n, v in (("guest name", guest), ("show name", show), ("Instagram tag", ig_h)) if not v or v.lower() not in t.lower()]
+        bad = caption_banned_hits(t)
+        out.append(("ok" if (t and not miss) else "warn", "Instagram caption has guest, show and Instagram tag." if (t and not miss) else
+                    "Instagram caption is missing: " + (", ".join(miss) if t else "it is empty")))
+        out.append(("ok" if not bad else "warn", "No banned words in the Instagram caption." if not bad else "Banned / risky words: " + ", ".join(bad)))
+        if x_h and x_h.lower() in t.lower():
+            out.append(("warn", "X tag found on Instagram. Remove it."))
+        if meta.get("sfw_censor") is True:
+            out.append(("ok", "Explicit words are masked on screen (SFW version)."))
+        elif meta.get("sfw_censor") is False:
+            out.append(("warn", "On-screen text is not censored. Use the Instagram · SFW version for Reels."))
+    else:
+        t = str(cl.get("x") or "")
+        miss = [n for n, v in (("guest name", guest), ("show name", show), ("X tag", x_h)) if not v or v.lower() not in t.lower()]
+        out.append(("ok" if (t and not miss) else "warn", "X caption has guest, show and X tag." if (t and not miss) else
+                    "X caption is missing: " + (", ".join(miss) if t else "it is empty")))
+    return out
+
+
+def render_qa_panel() -> None:
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    if not clips:
+        return
+    with st.expander("✅ Pre-upload QA checklist (checked automatically)", expanded=False):
+        for m in ss.pop("wm_stamp_msgs", []) or []:
+            st.success(m)
+        plat = st.radio("Check for", ["Instagram", "X (Twitter)"], horizontal=True, key="qa_platform")
+        st.caption("Audio quality itself still needs one listen: voice clear, music under it.")
+        if st.button("💧 Stamp the text watermark on all clips that do not have it", key="qa_stamp_wm", width="stretch"):
+            msgs = []
+            with st.spinner("Adding watermark (high-quality re-encode)..."):
+                for i in range(len(ss["clips"])):
+                    ss["clips"][i], m = stamp_text_watermark_onto_clip(ss["clips"][i])
+                    msgs.append(f"Clip {i + 1}: {m}")
+            save_workspace_state(checkpoint_label="text_watermark_stamped")
+            ss["wm_stamp_msgs"] = msgs
+            st.rerun()
+        icon = {"ok": "✅", "warn": "⚠️", "info": "ℹ️"}
+        for i, cl in enumerate(clips):
+            st.markdown(f"**Clip {i + 1}: {cl.get('name', '')}**")
+            for status, text in qa_for_clip(cl, "Instagram" if plat == "Instagram" else "X"):
+                st.markdown(f"- {icon[status]} {text}")
+# ===================== END CAMPAIGN PRESETS =====================
 
 
 def sync_auto_clip_count(source_key: str):
@@ -5345,7 +5845,7 @@ if page == "Campaign & Auto-Clipper":
 
         st.selectbox(
             "Hook banner placement timing",
-            ["8-Second Top Banner (0–8s)", "Full Clip Top Banner"],
+            ["3-Second Hook Banner (0–3s)", "8-Second Top Banner (0–8s)", "Full Clip Top Banner"],
             key="hook_banner_scope",
         )
 
@@ -5360,7 +5860,7 @@ if page == "Campaign & Auto-Clipper":
             st.text_input(
                 "Your custom hook (used if auto-hook is weak or forced)",
                 key="custom_hook_fallback",
-                max_chars=48,
+                max_chars=64,
                 placeholder="e.g. Watch what happens in the final seconds...",
             )
         with hk_c2:
@@ -5590,6 +6090,8 @@ if page == "Campaign & Auto-Clipper":
 
         with st.expander("🎨 Look Studio · logo, hook banner & captions (size, position, bold, colours, preview)", expanded=False):
             render_look_studio("s3")
+        with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
+            render_presets_studio("s3")
         with st.expander("🎵 Background track (added to every clip while rendering)", expanded=False):
             render_music_panel("s3", clip_len=exact_target_sec)
         q_col1, q_col2, q_col3, q_col4 = st.columns(4)
@@ -5630,7 +6132,7 @@ if page == "Campaign & Auto-Clipper":
             edited_hook = st.text_input(
                 f"Hook banner for {cand.get('title', f'Mix Stitch #{idx+1}')} (edit anytime before stitching)",
                 value=cand.get("hook", ""),
-                max_chars=48,
+                max_chars=64,
                 key=f"sec3_cand_hook_{cand.get('cid', idx)}",
             )
             cand["hook"] = edited_hook
@@ -5658,7 +6160,7 @@ if page == "Campaign & Auto-Clipper":
             rendered_now: list[dict] = []
             failed_msgs: list[str] = []
             tally_msgs: list[str] = []
-            banner_dur = 8.0 if str(st.session_state.hook_banner_scope or "").startswith("8-Second") else 9999.0
+            banner_dur = hook_banner_seconds(st.session_state.hook_banner_scope)
             wm_mode_now = st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)")
             render_prog = st.progress(0, text=f"Generating clips in Section 3: 0/{len(cands)}")
             status_slot = st.empty()
@@ -5790,6 +6292,7 @@ if page == "Campaign & Auto-Clipper":
                         "description": copy_pack["description"],
                     }
                     rec, _mus_msg = maybe_apply_music(rec)
+                    rec.setdefault("meta", {}).update(snapshot_preset_meta())
                     if _mus_msg:
                         tally_msgs.append(f"Clip {clip_num_global}: {_mus_msg}")
                     rendered_now.append(rec)
@@ -5891,7 +6394,7 @@ elif page == "Manual Clipper (Start → End)":
                 ),
                 key="ed_hook_line",
             )
-            hook_dur_opt = st.selectbox("Top hook duration", ["8s Banner", "Full Clip Banner"], key="ed_hook_dur")
+            hook_dur_opt = st.selectbox("Top hook duration", ["3s Hook (first 3 seconds)", "8s Banner", "Full Clip Banner"], key="ed_hook_dur")
         with b:
             aspect = st.selectbox("Aspect ratio", ["9:16 Vertical", "16:9 Landscape", "1:1 Square", "4:5 Portrait", "Keep original"], key="ed_aspect")
             fit_mode_ed = st.selectbox("9:16 Frame Fit", FIT_MODES, key="ed_fit_mode")
@@ -5902,6 +6405,8 @@ elif page == "Manual Clipper (Start → End)":
             add_sub = st.checkbox("Use full-video SRT on this clip (Optional)", value=bool(st.session_state.get("full_srt_cues")), key="ed_add_sub")
             mute_ed = st.checkbox("Stage 6: Mute original video audio", value=bool(st.session_state.get("mute_original_audio", False)), key="ed_mute_orig")
 
+        with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
+            render_presets_studio("man")
         with st.expander("🎵 Background track", expanded=False):
             render_music_panel("man", clip_len=max(1.0, float(end) - float(start)))
         if st.button("Render Manual Clip (Start → End)", type="primary", width="stretch", key="ed_render_btn"):
@@ -5953,7 +6458,7 @@ elif page == "Manual Clipper (Start → End)":
                             logo=st.session_state.logo_path if add_logo else None,
                             cues=cues if cues else None,
                             hook_banner_text=final_hook,
-                            hook_banner_duration=8.0 if hook_dur_opt.startswith("8s") else 9999.0,
+                            hook_banner_duration=3.0 if hook_dur_opt.startswith("3s") else (8.0 if hook_dur_opt.startswith("8s") else 9999.0),
                             src_w=src_w_ed,
                             src_h=src_h_ed,
                             caption_font_size=int(st.session_state.onscreen_caption_size),
@@ -6007,6 +6512,7 @@ elif page == "Manual Clipper (Start → End)":
                     st.success("Manual clip rendered and saved.")
                     _i_new = len(st.session_state.clips) - 1
                     st.session_state.clips[_i_new], _mm = maybe_apply_music(st.session_state.clips[_i_new])
+                    st.session_state.clips[_i_new].setdefault("meta", {}).update(snapshot_preset_meta())
                     save_workspace_state(checkpoint_label="manual_clip_music")
                     if _mm:
                         st.info(_mm)
@@ -6070,6 +6576,7 @@ elif page == "Brand Kit & Settings":
     render_srt_and_logo_beside(key_prefix="brandkit_beside", title="Brand Kit: SRT & Logo Side-by-Side")
     st.selectbox("Default Logo Watermark Mode", LOGO_WATERMARK_MODES, key="logo_watermark_mode")
     render_look_studio("bk")
+    render_presets_studio("bk")
     st.text_input("Brand Name", key="brand_name")
     st.text_input("Brand Accent Colour", key="brand_colour")
 
@@ -6155,6 +6662,11 @@ if page == "Videos Extracted":
             key="caption_instructions",
             height=70,
         )
+
+        with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
+            render_presets_studio("ve")
+        render_caption_options_panel()
+        render_qa_panel()
 
         sec4_style_col, sec4_gen_col, sec4_logo_btn_col, sec4_zip_col, sec4_clr_col = st.columns([1.0, 1.25, 1.15, 1.05, 0.8])
         with sec4_style_col:
@@ -6324,7 +6836,7 @@ if page == "Videos Extracted":
                                 st.session_state.clips[idx].update(pack)
                                 save_workspace_state(checkpoint_label=f"clip_{idx+1}_caption")
 
-                    t_yt, t_ig, t_fb = st.tabs(["YouTube", "Instagram", "Facebook"])
+                    t_yt, t_ig, t_fb, t_x = st.tabs(["YouTube", "Instagram", "Facebook", "X (Twitter)"])
                     with t_yt:
                         yt_val = st.text_area(
                             f"YouTube Title & Description (Clip {idx+1})",
@@ -6351,6 +6863,14 @@ if page == "Videos Extracted":
                             key=f"fb_area_{idx}",
                         )
                         st.session_state.clips[idx]["facebook"] = fb_val
+                    with t_x:
+                        x_val = st.text_area(
+                            f"X (Twitter) Caption (Clip {idx+1})",
+                            value=cl.get("x", ""),
+                            height=135,
+                            key=f"x_area_{idx}",
+                        )
+                        st.session_state.clips[idx]["x"] = x_val
 
                     render_fast_voice_reader(
                         f"YouTube: {cl.get('youtube', '')}\nInstagram: {cl.get('instagram', '')}\nFacebook: {cl.get('facebook', '')}".strip(),
