@@ -92,6 +92,36 @@ textarea,input{border-radius:10px!important}
 .step.done .n{background:var(--acc2);color:#04231b}
 .step .t{font-weight:650;font-size:.86rem}.step .s{color:var(--mut);font-size:.74rem}
 .ws-code-box{background:var(--card2);border:1px dashed #6366f1;border-radius:10px;padding:8px 10px;font-family:monospace;font-size:.82rem;color:#c7d2fe;word-break:break-all}
+/* ===== v3 polish: nav pills, landing cards, mobile ===== */
+.st-key-nav_page_radio div[role="radiogroup"]{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 14px 0}
+.st-key-nav_page_radio label[data-baseweb="radio"]{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:9px 16px;margin:0;cursor:pointer;min-height:44px;display:flex;align-items:center;transition:all .15s ease}
+.st-key-nav_page_radio label[data-baseweb="radio"] > div:first-child{display:none}
+.st-key-nav_page_radio label[data-baseweb="radio"]:hover{border-color:var(--acc);transform:translateY(-1px)}
+.st-key-nav_page_radio label[data-baseweb="radio"]:has(input:checked){background:linear-gradient(120deg,#6d6bff,#8b5cf6);border-color:transparent;box-shadow:0 6px 18px rgba(109,107,255,.35)}
+.st-key-nav_page_radio label[data-baseweb="radio"]:has(input:checked) p{color:#fff;font-weight:700}
+.st-key-nav_page_radio label[data-baseweb="radio"] p{font-size:.95rem;font-weight:600;margin:0}
+.qs-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 1rem 0}
+.qs-card{background:linear-gradient(160deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:16px 18px}
+.qs-n{width:30px;height:30px;border-radius:50%;background:linear-gradient(120deg,#6d6bff,#22d3a6);color:#04131a;font-weight:800;display:flex;align-items:center;justify-content:center;margin-bottom:8px}
+.qs-t{font-weight:750;font-size:1rem;margin-bottom:4px}.qs-s{color:var(--mut);font-size:.86rem;line-height:1.4}
+.cs-footer{margin:2.2rem 0 .5rem 0;padding:18px;border-top:1px solid var(--line);text-align:center;color:var(--mut);font-size:.85rem}
+.cs-footer span{font-size:.78rem;opacity:.8}
+.hero .trust{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:12px;color:#c9d0f5;font-size:.85rem}
+.stButton>button,.stDownloadButton>button{min-height:2.75rem}
+[data-testid="stTabs"] [role="tablist"]{overflow-x:auto;scrollbar-width:none}
+@media (max-width:768px){
+  .block-container{padding:.7rem .7rem 5rem .7rem}
+  .hero{padding:18px 16px;border-radius:18px}
+  .hero h1{font-size:1.55rem;letter-spacing:-.8px}
+  .hero .kick{font-size:.62rem}
+  .qs-grid{grid-template-columns:1fr}
+  .step{flex:1 1 44%}
+  .st-key-nav_page_radio div[role="radiogroup"]{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .st-key-nav_page_radio label[data-baseweb="radio"]{flex:0 0 auto;padding:9px 14px}
+  [data-testid="stMetric"]{padding:10px 12px}
+  h2,h3{font-size:1.25rem}
+}
+@media (hover:none){.stButton>button:hover,.stDownloadButton>button:hover{transform:none;box-shadow:none}}
 </style>
 """, unsafe_allow_html=True)
 
@@ -1015,7 +1045,7 @@ def open_saved_workspace(key: str) -> tuple[bool, str]:
 
 def clear_rendered_clips_only() -> None:
     for cl in st.session_state.get("clips") or []:
-        for k_f in ("path", "srt_path", "ass_path", "external_srt_path"):
+        for k_f in ("path", "srt_path", "ass_path", "external_srt_path", "clean_path", "pro_orig_path"):
             fp = cl.get(k_f)
             if fp:
                 Path(fp).unlink(missing_ok=True)
@@ -3613,6 +3643,7 @@ def render_stitched_clip(
     orig_volume: float = 1.0,
     vo_volume: float = 1.15,
     status_cb=None,
+    clean_output_path: str | None = None,
 ) -> str | None:
     """Stitch moments into one clip. Each moment may carry its own "source" file,
     so one clip can mix footage from up to 3 different videos."""
@@ -3724,6 +3755,12 @@ def render_stitched_clip(
             or has_vo
             or abs(float(orig_volume or 1.0) - 1.0) > 0.02
         )
+
+        if clean_output_path:
+            try:
+                shutil.copy2(joined_raw_path, clean_output_path)
+            except Exception:
+                pass
 
         if not needs_overlay_pass:
             shutil.move(str(joined_raw_path), output)
@@ -5964,6 +6001,342 @@ def render_pro_editor() -> None:
         st.rerun()
 
 
+# ----------------------------- NAVIGATION, LANDING & POLISH ------------
+NAV_PAGES = [
+    "Campaign & Auto-Clipper",
+    "Manual Clipper (Start → End)",
+    "Brand Kit & Settings",
+    "Videos Extracted",
+    "Saved Work",
+]
+NAV_ICONS = {
+    "Campaign & Auto-Clipper": "🚀",
+    "Manual Clipper (Start → End)": "✂️",
+    "Brand Kit & Settings": "🎨",
+    "Videos Extracted": "🎞️",
+    "Saved Work": "📁",
+}
+NAV_SHORT = {
+    "Campaign & Auto-Clipper": "Auto-Clip",
+    "Manual Clipper (Start → End)": "Manual Clip",
+    "Brand Kit & Settings": "Brand & Look",
+    "Videos Extracted": "My Clips",
+    "Saved Work": "Saved",
+}
+
+
+def _nav_label(p: str) -> str:
+    return f"{NAV_ICONS.get(p, '')} {NAV_SHORT.get(p, p)}"
+
+
+def inject_app_meta() -> None:
+    """Phone-friendly browser chrome: theme colour, home-screen app mode, no accidental zoom."""
+    components.html(
+        """<script>
+(function(){try{
+  var d = window.parent.document, h = d.head;
+  function m(n,c){var e=d.querySelector('meta[name="'+n+'"]'); if(!e){e=d.createElement('meta'); e.name=n; h.appendChild(e);} e.content=c;}
+  m('theme-color','#080b12'); m('apple-mobile-web-app-capable','yes'); m('mobile-web-app-capable','yes');
+  m('apple-mobile-web-app-status-bar-style','black-translucent'); m('format-detection','telephone=no');
+}catch(e){}})();
+</script>""",
+        height=0,
+    )
+
+
+def render_landing() -> None:
+    st.markdown(
+        """
+<div class="qs-grid">
+  <div class="qs-card"><div class="qs-n">1</div><div class="qs-t">Add your video</div>
+    <div class="qs-s">Upload up to 3 videos. Phone, camera or screen recordings all work.</div></div>
+  <div class="qs-card"><div class="qs-n">2</div><div class="qs-t">Let the app find the best moments</div>
+    <div class="qs-s">It scans audio, motion and speech, then stitches ready-to-post vertical clips.</div></div>
+  <div class="qs-card"><div class="qs-n">3</div><div class="qs-t">Polish &amp; download</div>
+    <div class="qs-s">Change or remove the hook and subtitles, colour-grade, add music, then download.</div></div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+    with st.expander("📘 30-second guide · works on iPhone, Android, Mac & Windows"):
+        st.markdown(
+            "- **Tap the menu pills at the top** to move between *Auto-Clip*, *Manual Clip*, *Brand & Look*, *My Clips* and *Saved*.\n"
+            "- **Your work saves itself** in this browser. Refresh or come back later and your project is still here.\n"
+            "- **On a phone:** tap the small arrow at the top-left for workspace tools. Use the *Download* buttons in **My Clips**; on iPhone, "
+            "choose *Save to Files* or *Save Video*.\n"
+            "- **Changed your mind about the hook or subtitles?** Open **My Clips → Hook & Subtitle Editor**. "
+            "You can remove them, retype them, or upload your own SRT after the clip is made."
+        )
+
+
+def render_footer() -> None:
+    st.markdown(
+        '<div class="cs-footer">🎬 <b>ClipStream Studio</b> · Auto-clip · Hook &amp; subtitle editor · Pro polish · '
+        "Works on iPhone, Android, Mac &amp; Windows<br><span>Your project is saved automatically in this browser.</span></div>",
+        unsafe_allow_html=True,
+    )
+
+
+# ----------------------------- HOOK & SUBTITLE EDITOR (after extraction) ----
+def _cues_from_own_text(text: str, dur: float, w: int, h: int) -> list[tuple]:
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in str(text or "").splitlines()]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        return []
+    wrap = 26 if h >= w else 36
+    step = max(0.8, float(dur) / len(lines))
+    cues: list[tuple] = []
+    for i, ln in enumerate(lines):
+        a = round(i * step, 2)
+        b = round(min(float(dur), (i + 1) * step), 2)
+        if b <= a + 0.1:
+            break
+        cues.append((a, b, wrap_caption_lines(ln, max_chars=wrap, max_lines=2)))
+    return cues
+
+
+def _auto_cues_for_clip(cl: dict, dur: float, w: int, h: int) -> list[tuple]:
+    meta = cl.get("meta") or {}
+    moments = meta.get("moments") or []
+    wrap = 26 if h >= w else 36
+    fallback = normalize_english_subtitle_text(
+        meta.get("transcript_excerpt") or meta.get("hook") or cl.get("name") or "")
+    try:
+        if moments:
+            return build_stitched_caption_cues(
+                transcript=st.session_state.get("transcript"), moments=moments, max_chars=wrap,
+                fallback_text=fallback, clip_duration=dur, transcripts=all_transcripts())
+        start = float(cl.get("start", 0.0) or 0.0) + float(meta.get("source_offset", 0.0) or 0.0)
+        return build_caption_cues(
+            transcript=st.session_state.get("transcript"), start=start, end=start + dur,
+            fallback_text=fallback, max_chars=wrap)
+    except Exception:
+        return []
+
+
+def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: list[tuple] | None,
+                           use_logo: bool, use_voiceover: bool) -> tuple[dict, str]:
+    """Rebuild a clip from its clean (no hook / no subtitles) video with exactly the overlays you choose."""
+    ss = st.session_state
+    clean = cl.get("clean_path")
+    base = clean if (clean and Path(clean).exists()) else cl.get("path")
+    if not base or not Path(base).exists():
+        return cl, "Clip file not found."
+    if not ffmpeg_ready():
+        return cl, "FFmpeg not available."
+    try:
+        info = probe_video(base)
+    except Exception as exc:
+        return cl, f"Could not read clip: {exc}"
+    dur = max(0.5, float(info.get("duration") or 1.0))
+    w, h = max(2, int(info.get("width") or 720)), max(2, int(info.get("height") or 1280))
+    logo = ss.get("logo_path") if use_logo else None
+    has_logo = bool(logo and Path(logo).exists())
+    vo = ss.get("voiceover_audio_path") if use_voiceover else None
+    has_vo = bool(vo and Path(vo).exists())
+    hook_text = str(hook_text or "").strip()
+    ws_dir = workspace_dir(ss.get("workspace_key", "default"))
+    stem = safe_name(Path(cl.get("path") or base).stem).split("_edit_")[0]
+    out_mp4 = ws_dir / f"{stem}_edit_{next(tempfile._get_candidate_names())}.mp4"
+    out_srt = ws_dir / f"{out_mp4.stem}.srt"
+
+    if not (hook_text or cues or has_logo or has_vo):
+        shutil.copy2(base, out_mp4)
+        saved_srt = None
+    else:
+        saved_srt = None
+        done = False
+        for ass_mode in (True, False):
+            graph: list[str] = ["[0:v]setsar=1[vbase]"]
+            inputs: list[str] = ["-i", str(base)]
+            nxt = 1
+            logo_idx = vo_idx = None
+            if has_logo:
+                logo_idx = nxt
+                nxt += 1
+                inputs += ["-i", str(logo)]
+            if has_vo:
+                vo_idx = nxt
+                nxt += 1
+                inputs += ["-i", str(vo)]
+            tmp: list[Path] = []
+            try:
+                current, saved_srt = append_overlays_and_subs(
+                    graph=graph, current_label="vbase", clip_duration=dur, out_w=w, out_h=h,
+                    logo=logo, logo_input_idx=logo_idx, cues=cues or None,
+                    hook_banner_text=hook_text, hook_banner_duration=hook_seconds,
+                    caption_font_size=int(ss.get("onscreen_caption_size", 32)),
+                    srt_output_path=str(out_srt) if cues else None, temp_text_files=tmp,
+                    ascii_only=(not ass_mode), use_ass=ass_mode,
+                    subtitle_accent_colour=ss.get("subtitle_accent_colour", "Creator Yellow"),
+                    logo_watermark_mode=ss.get("logo_watermark_mode", "Standard Corner (Subtle)"),
+                )
+                a_label, custom_audio = build_audio_stage(
+                    graph=graph, inputs=inputs, input_spec="0:a", clip_duration=dur,
+                    mute_original=bool(ss.get("mute_original_audio", False)) and has_vo,
+                    voiceover_path=vo if has_vo else None, normalize_audio=False, vo_input_idx=vo_idx,
+                    source_has_audio=bool(info.get("has_audio", True)),
+                ) if (has_vo or not info.get("has_audio", True)) else ("", False)
+                cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(graph), "-map", f"[{current}]"]
+                cmd += ["-map", a_label] if custom_audio else ["-map", "0:a?"]
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out_mp4)]
+                res = run_cmd(cmd, timeout=900)
+                if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 0:
+                    done = True
+                    break
+                if not ass_mode:
+                    out_mp4.unlink(missing_ok=True)
+                    return cl, (res.stderr[-700:] or "Re-building the clip failed.")
+            finally:
+                for tf in tmp:
+                    tf.unlink(missing_ok=True)
+                gc.collect()
+        if not done:
+            return cl, "Re-building the clip failed."
+
+    old = cl.get("path")
+    upd = dict(cl)
+    meta = dict(cl.get("meta") or {})
+    upd["path"] = str(out_mp4)
+    upd["srt_path"] = saved_srt if (saved_srt and Path(saved_srt).exists()) else None
+    upd["end"] = round(float(cl.get("start", 0.0) or 0.0) + dur, 2)
+    meta["hook"] = hook_text
+    meta["hook_removed"] = not bool(hook_text)
+    meta["subtitles_burned_en"] = bool(cues)
+    meta["logo_applied_post_render"] = bool(has_logo)
+    meta.pop("pro_edits", None)
+    upd["meta"] = meta
+    upd.pop("pro_orig_path", None)
+    upd.pop("pro_orig_span", None)
+    if old and old != str(out_mp4) and old != clean and "_edit_" in Path(old).name and Path(old).exists():
+        Path(old).unlink(missing_ok=True)
+    bits = [("hook: " + hook_text[:28]) if hook_text else "no hook", f"{len(cues)} subtitle line(s)" if cues else "no subtitles"]
+    return upd, "Done · " + " · ".join(bits)
+
+
+def render_caption_editor() -> None:
+    ss = st.session_state
+    st.subheader("Stage 7 · Hook & Subtitle Editor (change it after the clip is made)")
+    clips = ss.get("clips") or []
+    if not clips:
+        st.caption("Make or import a clip first. Then you can remove its hook or subtitles, or add your own, at any time.")
+        return
+    idx = int(st.selectbox("Clip", list(range(len(clips))),
+                           format_func=lambda i: f"Clip {i + 1}: {clips[i].get('name', 'Clip')}", key="ce_clip_idx"))
+    cl = clips[idx]
+    if not (cl.get("path") and Path(cl["path"]).exists()):
+        st.warning("This clip's file is missing.")
+        return
+    has_clean = bool(cl.get("clean_path") and Path(cl["clean_path"]).exists())
+    meta = cl.get("meta") or {}
+    cur_hook = str(meta.get("hook") or "")
+    try:
+        info = probe_video(cl["path"])
+        dur, w, h = float(info.get("duration") or 10.0), int(info.get("width") or 720), int(info.get("height") or 1280)
+    except Exception:
+        dur, w, h = 10.0, 720, 1280
+    if has_clean:
+        st.success("✅ This clip keeps a clean copy, so hook and subtitles can be fully removed or replaced.")
+    else:
+        st.info("This clip was made before clean copies existed. You can add new text on top, but the old text stays. "
+                "To remove it completely, render the clip again.")
+    st.caption(f"Current hook: **{cur_hook or '— none —'}** · Subtitles: **{'yes' if meta.get('subtitles_burned_en') else 'no'}**")
+    kk = f"{idx}_{int(dur * 10)}"
+    has_logo_file = bool(ss.get("logo_path") and Path(ss["logo_path"]).exists())
+    has_vo_file = bool(ss.get("voiceover_audio_path") and Path(ss["voiceover_audio_path"]).exists())
+    hook_secs_default = 8.0
+
+    def _run(hook_text: str, hook_secs: float, cues, logo_on: bool, vo_on: bool, targets: list[int]) -> None:
+        msgs = []
+        with st.spinner(f"Rebuilding {len(targets)} clip(s)..."):
+            for ti in targets:
+                tcl = ss["clips"][ti]
+                tcues = cues
+                if callable(cues):
+                    try:
+                        ti_info = probe_video(tcl.get("clean_path") if tcl.get("clean_path") and Path(tcl["clean_path"]).exists() else tcl["path"])
+                        tcues = cues(tcl, float(ti_info.get("duration") or 10.0), int(ti_info.get("width") or 720), int(ti_info.get("height") or 1280))
+                    except Exception:
+                        tcues = []
+                rec, msg = compose_clip_from_base(tcl, hook_text if hook_text != "__CURRENT__" else str((tcl.get("meta") or {}).get("hook") or ""),
+                                                  hook_secs, tcues, logo_on, vo_on)
+                ss["clips"][ti] = rec
+                msgs.append(f"Clip {ti + 1}: {msg}")
+        save_workspace_state(checkpoint_label="caption_editor")
+        st.success(" · ".join(msgs))
+        st.rerun()
+
+    st.markdown("**Quick fixes**")
+    qa, qb, qc = st.columns(3)
+    with qa:
+        if st.button("🧽 Remove hook", width="stretch", key=f"ce_q_hook_{kk}"):
+            _run("", hook_secs_default, _auto_cues_for_clip if meta.get("subtitles_burned_en") else None, has_logo_file, has_vo_file, [idx])
+    with qb:
+        if st.button("🧽 Remove subtitles", width="stretch", key=f"ce_q_sub_{kk}"):
+            _run("__CURRENT__", hook_secs_default, None, has_logo_file, has_vo_file, [idx])
+    with qc:
+        if st.button("🧼 Clean video (no hook, no subtitles)", width="stretch", key=f"ce_q_both_{kk}"):
+            _run("", hook_secs_default, None, has_logo_file, has_vo_file, [idx])
+
+    st.markdown("**Or set exactly what you want**")
+    hc, sc = st.columns(2, gap="large")
+    with hc:
+        st.markdown("🪝 **Hook banner**")
+        hook_mode = st.radio("Hook", ["Keep current hook", "No hook", "Write my own hook"], key=f"ce_hook_mode_{kk}",
+                             label_visibility="collapsed")
+        own_hook = st.text_input("My hook text", value=cur_hook, max_chars=64, key=f"ce_own_hook_{kk}",
+                                 disabled=(hook_mode != "Write my own hook"))
+        hook_len = st.selectbox("Show hook for", ["First 3 seconds", "First 8 seconds", "Whole clip"], index=1, key=f"ce_hook_len_{kk}",
+                                disabled=(hook_mode == "No hook"))
+    with sc:
+        st.markdown("💬 **Subtitles**")
+        sub_mode = st.radio("Subtitles", ["No subtitles", "Auto from speech", "Type my own", "Upload my SRT"],
+                            index=1 if meta.get("subtitles_burned_en") else 0, key=f"ce_sub_mode_{kk}",
+                            label_visibility="collapsed")
+        own_sub = ""
+        up_srt = None
+        if sub_mode == "Type my own":
+            own_sub = st.text_area("One subtitle per line (they are spread evenly over the clip)", height=130, key=f"ce_own_sub_{kk}",
+                                   placeholder="First line shown...\nSecond line shown...\nThird line shown...")
+        elif sub_mode == "Upload my SRT":
+            up_srt = st.file_uploader("SRT file (times start at 00:00 for this clip)", type=["srt"], key=f"ce_srt_{kk}")
+    o1, o2 = st.columns(2)
+    with o1:
+        logo_on = st.checkbox("Show my logo", value=has_logo_file, disabled=not has_logo_file, key=f"ce_logo_{kk}")
+    with o2:
+        vo_on = st.checkbox("Add my Stage 6 voiceover", value=False, disabled=not has_vo_file, key=f"ce_vo_{kk}")
+    all_clips = st.checkbox("Apply the same choice to ALL clips (hook text and subtitles typed by you are shared)", key=f"ce_all_{kk}")
+
+    if st.button("✅ Apply hook & subtitle changes", type="primary", width="stretch", key=f"ce_apply_{kk}"):
+        if hook_mode == "No hook":
+            hook_text = ""
+        elif hook_mode == "Write my own hook":
+            hook_text = own_hook.strip()
+        else:
+            hook_text = "__CURRENT__"
+        hook_secs = {"First 3 seconds": 3.0, "First 8 seconds": 8.0, "Whole clip": 9999.0}[hook_len]
+        cues: object = None
+        if sub_mode == "Auto from speech":
+            cues = _auto_cues_for_clip
+        elif sub_mode == "Type my own":
+            cues = (lambda c, d, ww, hh, _t=own_sub: _cues_from_own_text(_t, d, ww, hh)) if own_sub.strip() else None
+        elif sub_mode == "Upload my SRT":
+            if up_srt is None:
+                st.warning("Choose an SRT file first.")
+                return
+            try:
+                parsed = parse_srt_file(save_upload(up_srt, suffix=".srt"))
+                wrap = 26 if h >= w else 36
+                srt_cues = [(a, min(b, dur), wrap_caption_lines(t, max_chars=wrap, max_lines=2)) for a, b, t in parsed if a < dur]
+                cues = (lambda c, d, ww, hh, _s=srt_cues: _s) if srt_cues else None
+            except Exception as exc:
+                st.error(f"SRT problem: {exc}")
+                return
+        targets = list(range(len(clips))) if all_clips else [idx]
+        _run(hook_text, hook_secs, cues, logo_on, vo_on, targets)
+
+
 def sync_auto_clip_count(source_key: str):
     try:
         val = max(1, min(6, int(st.session_state.get(source_key, 2))))
@@ -5977,16 +6350,17 @@ persist_browser_workspace(st.session_state.get("workspace_key", ""))
 
 # ----------------------------- HEADER & NAV -----------------------------
 st.markdown(f"""<div class="hero">
-<div class="kick">UP TO {MAX_SOURCE_VIDEOS} VIDEOS MIXED INTO EVERY CLIP · EXACT SECONDS · WORKSPACE CODE RESUME · MULTI-PLATFORM COPY</div>
+<div class="kick">AI VIDEO CLIPPER · AUTO-CLIP · HOOK &amp; SUBTITLE EDITOR · PRO POLISH</div>
 <h1>🎬 {APP_NAME}</h1>
-<p class="muted">Add up to {MAX_SOURCE_VIDEOS} campaign videos, type the clip length in seconds, and every clip mixes peak moments from all of them. SRT & logo anytime, resume via Workspace Code.</p>
-<span class="pill">Mix Up to {MAX_SOURCE_VIDEOS} Videos Per Clip</span>
-<span class="pill">Exact Seconds Tally</span>
-<span class="pill">Audio + Motion + Guess Fallback</span>
-<span class="pill">Never-Repeat Recipes</span>
-<span class="pill">Workspace Code Loader</span>
-<span class="pill">Look Studio: Logo · Hook · Captions</span>
+<p class="muted">Turn long videos into scroll-stopping vertical clips in minutes. Edit the hook and subtitles even after the clip is made, add music, colour-grade and download.</p>
+<span class="pill">Auto-clips from up to {MAX_SOURCE_VIDEOS} videos</span>
+<span class="pill">Change or remove hook &amp; subtitles anytime</span>
+<span class="pill">Pro editor &amp; music</span>
+<span class="pill">Auto-saves your project</span>
+<div class="trust"><span>📱 iPhone</span><span>🤖 Android</span><span>🍎 Mac</span><span>🪟 Windows</span><span>✔ No sign-up needed</span></div>
 </div>""", unsafe_allow_html=True)
+inject_app_meta()
+page = st.radio("Navigation", NAV_PAGES, horizontal=True, label_visibility="collapsed", key="nav_page_radio", format_func=_nav_label)
 
 if not ffmpeg_ready():
     st.error("FFmpeg and ffprobe are required for video processing. Add `ffmpeg` to `packages.txt` on Streamlit Cloud or install it locally.")
@@ -5999,13 +6373,7 @@ slots_now: list[dict] = list(st.session_state.get("source_videos") or [])
 
 with st.sidebar:
     st.title("STUDIO")
-    page = st.radio("Navigation", [
-        "Campaign & Auto-Clipper",
-        "Manual Clipper (Start → End)",
-        "Brand Kit & Settings",
-        "Videos Extracted",
-        "Saved Work",
-    ], label_visibility="collapsed", key="nav_page_radio")
+    st.caption("Switch pages with the pills at the top of the screen.")
 
     st.divider()
     st.markdown("**Workspace Code & Resume**")
@@ -6079,6 +6447,8 @@ with st.sidebar:
 
 # ----------------------------- PAGE 1: CAMPAIGN & AUTO-CLIPPER --------
 if page == "Campaign & Auto-Clipper":
+    if not slots_now and not st.session_state.get("clips"):
+        render_landing()
     _steps = [
         ("Load videos", f"{len(slots_now)}/{MAX_SOURCE_VIDEOS} loaded", bool(slots_now)),
         ("Add brief", "optional", bool((st.session_state.get("brief") or "").strip())),
@@ -6663,6 +7033,7 @@ if page == "Campaign & Auto-Clipper":
                         status_slot.caption(f"Clip {c_idx}/{len(cands)} · {msg} ({elapsed:.1f}s elapsed)")
 
                     saved_srt = render_stitched_clip(
+                        clean_output_path=str(out_file.with_name(out_file.stem + "_clean.mp4")),
                         source=st.session_state.source_video,
                         output=str(out_file),
                         moments=moments,
@@ -6726,6 +7097,7 @@ if page == "Campaign & Auto-Clipper":
                     rec = {
                         "name": f"{clip_meta['title']} ({default_asp})",
                         "path": str(out_file),
+                        "clean_path": str(out_file.with_name(out_file.stem + "_clean.mp4")),
                         "srt_path": saved_srt,
                         "start": float(moments[0]["start"]),
                         "end": round(float(moments[0]["start"]) + stitched_sec, 1),
@@ -6919,6 +7291,18 @@ elif page == "Manual Clipper (Start → End)":
                             subtitle_accent_colour=st.session_state.get("subtitle_accent_colour", "Creator Yellow"),
                             logo_watermark_mode=wm_mode_ed,
                         )
+                        clean_out = out.with_name(out.stem + "_clean.mp4")
+                        try:
+                            render_video(
+                                active_src_path, str(clean_out), start, end, aspect, resolution, crf,
+                                logo=None, cues=None, hook_banner_text="", hook_banner_duration=8.0,
+                                src_w=src_w_ed, src_h=src_h_ed,
+                                caption_font_size=int(st.session_state.onscreen_caption_size),
+                                normalize_audio=False, clip_index=clip_idx - 1, srt_output_path=None,
+                                fit_mode=fit_mode_ed, mute_original=bool(mute_ed), voiceover_path=None,
+                            )
+                        except Exception:
+                            clean_out.unlink(missing_ok=True)
                     st.session_state.used_clip_windows.append([round(start, 1), round(end, 1)])
                     c_meta = {
                         "mode": "Manual Clip",
@@ -6946,7 +7330,7 @@ elif page == "Manual Clipper (Start → End)":
                         caption_style="Hook / Viral",
                     )
                     st.session_state.clips.append({
-                        "name": f"{clip_name} ({aspect})", "path": str(out), "srt_path": saved_srt,
+                        "name": f"{clip_name} ({aspect})", "path": str(out), "clean_path": str(out.with_name(out.stem + "_clean.mp4")), "srt_path": saved_srt,
                         "start": start, "end": end, "source_offset": float(src_offset_ed), "aspect": aspect, "resolution": resolution,
                         "meta": c_meta,
                         "caption_style": copy_pack["caption_style"],
@@ -7422,10 +7806,14 @@ if page == "Videos Extracted":
             )
 
     st.divider()
+    render_caption_editor()
+
+    st.divider()
     render_pro_editor()
 
     st.divider()
     render_stage7_music()
 
 
+render_footer()
 autosave_workspace()
