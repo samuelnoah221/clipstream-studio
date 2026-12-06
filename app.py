@@ -4117,7 +4117,7 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
 
 def init_state():
     defaults = {
-        "workspace_key": "session_" + uuid.uuid4().hex[:12],
+        "workspace_key": _browser_ws_key() or ("session_" + uuid.uuid4().hex[:12]),
         "workspace_code_input": "",
         "workspace_loaded_once": False,
         "last_saved_at": None,
@@ -4206,6 +4206,8 @@ def init_state():
             qp_ws = str(st.query_params.get("ws", "") or "")
         except Exception:
             qp_ws = ""
+        if not qp_ws:
+            qp_ws = _browser_ws_key()
         if qp_ws and not st.session_state.get("source_videos") and not st.session_state.get("clips"):
             try:
                 load_workspace_by_code(qp_ws)
@@ -5518,6 +5520,450 @@ def render_qa_panel() -> None:
 # ===================== END CAMPAIGN PRESETS =====================
 
 
+# ----------------------------- BROWSER MEMORY + AUTOSAVE ---------------
+def _browser_ws_key() -> str:
+    """Workspace id remembered by this browser (cookie). Empty when unavailable."""
+    try:
+        ck = st.context.cookies  # Streamlit >= 1.37
+        return normalize_workspace_code(str(ck.get("cs_ws", "") or ""))
+    except Exception:
+        return ""
+
+
+def persist_browser_workspace(key: str) -> None:
+    """Remember this workspace in the browser (cookie + localStorage) so a refresh,
+    a closed tab or a new visit reopens the same project without typing a code."""
+    safe_key = re.sub(r"[^a-zA-Z0-9_-]", "", str(key or ""))
+    if not safe_key:
+        return
+    components.html(
+        f"""<script>
+(function(){{
+  try {{
+    var KEY = "{safe_key}";
+    var p = window.parent;
+    var url = new URL(p.location.href);
+    var has = url.searchParams.get("ws");
+    var saved = p.localStorage.getItem("cs_ws");
+    if (!has && saved && saved !== KEY && !p.sessionStorage.getItem("cs_redirected")) {{
+      p.sessionStorage.setItem("cs_redirected", "1");
+      url.searchParams.set("ws", saved);
+      p.location.replace(url.toString());
+      return;
+    }}
+    p.localStorage.setItem("cs_ws", KEY);
+    p.document.cookie = "cs_ws=" + encodeURIComponent(KEY) + "; max-age=31536000; path=/; SameSite=Lax";
+  }} catch (e) {{}}
+}})();
+</script>""",
+        height=0,
+    )
+
+
+def autosave_workspace(min_gap: float = 2.0) -> None:
+    """Silently save the whole project at the end of every run (throttled, only when something changed)."""
+    import hashlib
+    ss = st.session_state
+    if not (ss.get("source_videos") or ss.get("clips") or str(ss.get("brief") or "").strip()):
+        return
+    now = time.time()
+    if now - float(ss.get("_autosave_ts", 0.0) or 0.0) < min_gap:
+        return
+    ss["_autosave_ts"] = now
+    try:
+        payload = _collect_state_payload("autosave")
+        payload.pop("saved_at", None)
+        payload.pop("checkpoint_label", None)
+        sig = hashlib.md5(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        if sig == ss.get("_autosave_sig"):
+            return
+        ss["_autosave_sig"] = sig
+        save_workspace_state(checkpoint_label="autosave")
+    except Exception:
+        pass
+
+
+# ----------------------------- PRO EDITOR (CapCut-style polish) --------
+PRO_LOOKS = {
+    "None": "",
+    "Vivid pop": "eq=saturation=1.35:contrast=1.08",
+    "Warm sunset": "colorbalance=rs=.10:gs=.02:bs=-.10:rm=.05:bm=-.05",
+    "Cool blue": "colorbalance=rs=-.08:bs=.10:rm=-.04:bm=.06",
+    "Cinematic": "curves=preset=medium_contrast,colorbalance=rs=.05:bs=-.03:rh=.06:bh=-.04,eq=saturation=0.92",
+    "Moody dark": "curves=preset=darker,eq=contrast=1.12:saturation=0.9",
+    "Bright & clean": "curves=preset=lighter,eq=saturation=1.08",
+    "Vintage film": "curves=preset=vintage",
+    "Black & white": "hue=s=0,curves=preset=strong_contrast",
+}
+
+PRO_DEFAULT_OPTS = {
+    "trim_start": 0.0, "trim_end": 0.0, "speed": 1.0, "reverse": False,
+    "look": "None", "brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "temperature": 0.0,
+    "sharpen": 0.0, "denoise": False, "vignette": False, "grain": False, "mirror": False,
+    "zoom_pct": 0, "fade_in": 0.0, "fade_out": 0.0,
+    "a_volume": 1.0, "a_loudnorm": False, "a_denoise": False, "a_bass": 0, "mute": False,
+}
+
+PRO_POLISH_OPTS = {
+    **PRO_DEFAULT_OPTS,
+    "contrast": 1.06, "saturation": 1.12, "sharpen": 0.7, "denoise": True,
+    "fade_in": 0.25, "fade_out": 0.35, "a_loudnorm": True, "a_denoise": True,
+}
+
+
+def _atempo_chain(speed: float) -> str:
+    parts: list[str] = []
+    s = max(0.25, min(4.0, float(speed)))
+    while s > 2.0:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        parts.append("atempo=0.5")
+        s *= 2.0
+    parts.append(f"atempo={s:.4f}")
+    return ",".join(parts)
+
+
+def pro_effect_filters(o: dict, w: int, h: int, out_dur: float, include_time: bool = True) -> list[str]:
+    """Video filters for colour, effects, zoom and fades (everything except trim / speed / reverse)."""
+    vf: list[str] = []
+    zoom = max(0, min(40, int(o.get("zoom_pct") or 0)))
+    if include_time and zoom > 0 and out_dur > 0.3:
+        z = zoom / 100.0
+        vf.append(
+            f"scale=w='ceil(iw*(1+{z:.3f}*t/{out_dur:.2f})/2)*2':h='ceil(ih*(1+{z:.3f}*t/{out_dur:.2f})/2)*2':eval=frame,"
+            f"crop={int(w)}:{int(h)}"
+        )
+    look = PRO_LOOKS.get(str(o.get("look") or "None"), "")
+    if look:
+        vf.append(look)
+    b, c, s = float(o.get("brightness") or 0.0), float(o.get("contrast") or 1.0), float(o.get("saturation") or 1.0)
+    if abs(b) > 0.005 or abs(c - 1.0) > 0.005 or abs(s - 1.0) > 0.005:
+        vf.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={s:.3f}")
+    t = float(o.get("temperature") or 0.0)
+    if abs(t) > 0.01:
+        vf.append(f"colorbalance=rs={t * 0.15:.3f}:rm={t * 0.08:.3f}:bs={-t * 0.15:.3f}:bm={-t * 0.08:.3f}")
+    if o.get("denoise"):
+        vf.append("hqdn3d=3:2:4:3")
+    sh = float(o.get("sharpen") or 0.0)
+    if sh > 0.01:
+        vf.append(f"unsharp=5:5:{min(2.0, sh * 1.5):.2f}:5:5:0")
+    if o.get("vignette"):
+        vf.append("vignette=PI/5")
+    if o.get("grain"):
+        vf.append("noise=alls=10:allf=t")
+    if o.get("mirror"):
+        vf.append("hflip")
+    if include_time:
+        fi, fo = float(o.get("fade_in") or 0.0), float(o.get("fade_out") or 0.0)
+        if fi > 0.01:
+            vf.append(f"fade=t=in:st=0:d={min(fi, out_dur / 2):.2f}")
+        if fo > 0.01 and out_dur > 0.6:
+            d = min(fo, out_dur / 2)
+            vf.append(f"fade=t=out:st={max(0.0, out_dur - d):.2f}:d={d:.2f}")
+    return vf
+
+
+def _pro_finish_record(clip_rec: dict, out_path: Path, out_dur: float, label: str) -> dict:
+    upd = dict(clip_rec)
+    meta = dict(clip_rec.get("meta") or {})
+    if "pro_orig_path" not in upd:
+        upd["pro_orig_path"] = clip_rec.get("path")
+        upd["pro_orig_span"] = [clip_rec.get("start", 0.0), clip_rec.get("end", 0.0)]
+    meta["pro_edits"] = list(meta.get("pro_edits") or []) + [label]
+    upd["meta"] = meta
+    upd["path"] = str(out_path)
+    upd["end"] = round(float(clip_rec.get("start", 0.0) or 0.0) + max(0.1, out_dur), 2)
+    return upd
+
+
+def pro_edit_clip(clip_rec: dict, opts: dict) -> tuple[dict, str]:
+    """One-pass CapCut-style edit: trim, speed, reverse, colour, effects, fades and audio polish."""
+    o = {**PRO_DEFAULT_OPTS, **(opts or {})}
+    src = clip_rec.get("path") or ""
+    if not src or not Path(src).exists():
+        return clip_rec, "Skipped (clip file not found)."
+    if not ffmpeg_ready():
+        return clip_rec, "Skipped (FFmpeg not available)."
+    try:
+        info = probe_video(src)
+    except Exception as exc:
+        return clip_rec, f"Could not read clip: {exc}"
+    dur = max(0.6, float(info.get("duration") or 1.0))
+    w, h = max(2, int(info.get("width") or 720)), max(2, int(info.get("height") or 1280))
+    has_audio = bool(info.get("has_audio", True))
+    ts = max(0.0, min(float(o["trim_start"]), dur - 0.5))
+    te = float(o["trim_end"]) if float(o["trim_end"]) > 0 else dur
+    te = max(ts + 0.5, min(te, dur))
+    seg = te - ts
+    speed = max(0.25, min(4.0, float(o["speed"])))
+    out_dur = seg / speed
+
+    vf: list[str] = []
+    af: list[str] = []
+    if o["reverse"]:
+        vf.append("reverse")
+        af.append("areverse")
+    if abs(speed - 1.0) > 0.01:
+        vf.append(f"setpts=PTS/{speed:.4f}")
+        af.append(_atempo_chain(speed))
+    vf += pro_effect_filters(o, w, h, out_dur, include_time=True)
+    vf.append("format=yuv420p")
+
+    use_audio = has_audio and not o["mute"]
+    if use_audio:
+        if o["a_denoise"]:
+            af.append("highpass=f=70,afftdn=nf=-28")
+        if int(o["a_bass"]) != 0:
+            af.append(f"equalizer=f=110:t=q:w=1:g={int(o['a_bass'])}")
+        if abs(float(o["a_volume"]) - 1.0) > 0.02:
+            af.append(f"volume={float(o['a_volume']):.2f}")
+        if o["a_loudnorm"]:
+            af.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        fi, fo = float(o["fade_in"]), float(o["fade_out"])
+        if fi > 0.01:
+            af.append(f"afade=t=in:st=0:d={min(fi, out_dur / 2):.2f}")
+        if fo > 0.01 and out_dur > 0.6:
+            d = min(fo, out_dur / 2)
+            af.append(f"afade=t=out:st={max(0.0, out_dur - d):.2f}:d={d:.2f}")
+
+    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    out_mp4 = ws_dir / f"{safe_name(Path(src).stem)}_pro_{next(tempfile._get_candidate_names())}.mp4"
+    cmd = ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-t", f"{seg:.2f}", "-i", src, "-vf", ",".join(vf)]
+    if use_audio:
+        if af:
+            cmd += ["-af", ",".join(af)]
+        cmd += ["-c:a", "aac", "-b:a", "160k"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-movflags", "+faststart", str(out_mp4)]
+    res = run_cmd(cmd, timeout=900)
+    if res.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
+        out_mp4.unlink(missing_ok=True)
+        return clip_rec, (res.stderr[-900:] or "Pro edit failed.")
+    gc.collect()
+    bits = []
+    if abs(speed - 1.0) > 0.01:
+        bits.append(f"{speed:g}x speed")
+    if o["look"] != "None":
+        bits.append(o["look"])
+    if o["reverse"]:
+        bits.append("reverse")
+    label = ", ".join(bits) or "polish"
+    return _pro_finish_record(clip_rec, out_mp4, out_dur, label), f"Edited ({label}) · new length {out_dur:.1f}s."
+
+
+def detect_keep_segments(path: str, noise_db: float = -35.0, min_silence: float = 0.45, pad: float = 0.07) -> tuple[list[tuple[float, float]], float]:
+    """Spoken/active parts of a clip (silence removed). Returns (segments, total_duration)."""
+    info = probe_video(path)
+    dur = float(info.get("duration") or 0.0)
+    res = run_cmd(["ffmpeg", "-hide_banner", "-i", path, "-af",
+                   f"silencedetect=noise={noise_db}dB:d={min_silence}", "-f", "null", "-"], timeout=300)
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", res.stderr or "")]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", res.stderr or "")]
+    sil: list[tuple[float, float]] = []
+    for i, s in enumerate(starts):
+        e = ends[i] if i < len(ends) else dur
+        sil.append((s, e))
+    keep: list[tuple[float, float]] = []
+    cur = 0.0
+    for s, e in sil:
+        if s - cur > 0.25:
+            keep.append((max(0.0, cur - pad), min(dur, s + pad)))
+        cur = e
+    if dur - cur > 0.25:
+        keep.append((max(0.0, cur - pad), dur))
+    return keep[:60], dur
+
+
+def pro_remove_silence(clip_rec: dict, noise_db: float = -35.0, min_silence: float = 0.45) -> tuple[dict, str]:
+    src = clip_rec.get("path") or ""
+    if not src or not Path(src).exists() or not ffmpeg_ready():
+        return clip_rec, "Skipped (clip file or FFmpeg missing)."
+    try:
+        info = probe_video(src)
+        if not info.get("has_audio", True):
+            return clip_rec, "This clip has no audio, so there is no silence to cut."
+        keep, dur = detect_keep_segments(src, noise_db, min_silence)
+    except Exception as exc:
+        return clip_rec, f"Silence scan failed: {exc}"
+    kept = sum(e - s for s, e in keep)
+    if not keep or kept >= dur - 0.4:
+        return clip_rec, "No silent gaps found to remove (try a higher sensitivity)."
+    parts, labels = [], []
+    for i, (s, e) in enumerate(keep):
+        parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{i}]")
+        parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        labels.append(f"[v{i}][a{i}]")
+    parts.append(f"{''.join(labels)}concat=n={len(keep)}:v=1:a=1[v][a]")
+    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    out_mp4 = ws_dir / f"{safe_name(Path(src).stem)}_nosil_{next(tempfile._get_candidate_names())}.mp4"
+    res = run_cmd(["ffmpeg", "-y", "-i", src, "-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out_mp4)], timeout=900)
+    if res.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
+        out_mp4.unlink(missing_ok=True)
+        return clip_rec, (res.stderr[-900:] or "Silence removal failed.")
+    return _pro_finish_record(clip_rec, out_mp4, kept, "silence removed"), f"Cut {dur - kept:.1f}s of silence · new length {kept:.1f}s."
+
+
+def pro_revert_clip(clip_rec: dict) -> tuple[dict, str]:
+    orig = clip_rec.get("pro_orig_path")
+    if not orig or not Path(orig).exists():
+        return clip_rec, "Nothing to revert."
+    upd = dict(clip_rec)
+    cur = upd.get("path")
+    upd["path"] = orig
+    span = upd.pop("pro_orig_span", None)
+    if span:
+        upd["start"], upd["end"] = span[0], span[1]
+    upd.pop("pro_orig_path", None)
+    meta = dict(upd.get("meta") or {})
+    meta.pop("pro_edits", None)
+    upd["meta"] = meta
+    if cur and cur != orig and Path(cur).exists():
+        Path(cur).unlink(missing_ok=True)
+    return upd, "Reverted to the original clip."
+
+
+def pro_preview_frame(clip_rec: dict, opts: dict, at: float) -> Path | None:
+    src = clip_rec.get("path") or ""
+    if not src or not Path(src).exists():
+        return None
+    o = {**PRO_DEFAULT_OPTS, **opts}
+    try:
+        info = probe_video(src)
+    except Exception:
+        return None
+    w, h = int(info.get("width") or 720), int(info.get("height") or 1280)
+    vf = pro_effect_filters(o, w, h, 1.0, include_time=False)
+    out = workspace_dir(st.session_state.get("workspace_key", "default")) / f"proprev_{next(tempfile._get_candidate_names())}.jpg"
+    cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, min(at, float(info.get('duration') or 1.0) - 0.2)):.2f}", "-i", src]
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
+    cmd += ["-frames:v", "1", "-q:v", "3", str(out)]
+    res = run_cmd(cmd, timeout=60)
+    return out if (res.returncode == 0 and out.exists() and out.stat().st_size > 0) else None
+
+
+def render_pro_editor() -> None:
+    ss = st.session_state
+    st.subheader("Stage 8 · Pro Editor (CapCut-style polish)")
+    clips = ss.get("clips") or []
+    if not clips:
+        st.caption("Render or import a clip first, then trim, change speed, colour-grade and polish audio here.")
+        return
+    idx = st.selectbox("Clip to edit", list(range(len(clips))),
+                       format_func=lambda i: f"Clip {i + 1}: {clips[i].get('name', 'Clip')}", key="pro_clip_idx")
+    cl = clips[int(idx)]
+    if not (cl.get("path") and Path(cl["path"]).exists()):
+        st.warning("This clip's file is missing.")
+        return
+    try:
+        info = probe_video(cl["path"])
+    except Exception:
+        info = {"duration": float(cl.get("end", 10)) - float(cl.get("start", 0)), "has_audio": True}
+    dur = max(1.0, float(info.get("duration") or 10.0))
+    edits = (cl.get("meta") or {}).get("pro_edits") or []
+    st.caption(f"Length **{dur:.1f}s**" + (f" · edits so far: {', '.join(edits)}" if edits else ""))
+    kk = f"{idx}_{int(dur * 10)}"
+
+    q1, q2, q3 = st.columns(3)
+    with q1:
+        if st.button("✨ One-click Pro Polish", type="primary", width="stretch", key=f"pro_polish_{kk}"):
+            with st.spinner("Polishing: sharpen, denoise, colour pop, loudness, fades..."):
+                rec, msg = pro_edit_clip(cl, PRO_POLISH_OPTS)
+            ss["clips"][int(idx)] = rec
+            save_workspace_state(checkpoint_label="pro_polish")
+            st.success(msg)
+            st.rerun()
+    with q2:
+        sens = st.select_slider("Silence cutter sensitivity", ["Gentle", "Normal", "Tight"], value="Normal", key=f"pro_sil_s_{kk}")
+        if st.button("🔇 Remove silences (jump-cut)", width="stretch", key=f"pro_sil_{kk}"):
+            nd, ms = {"Gentle": (-40.0, 0.8), "Normal": (-35.0, 0.45), "Tight": (-30.0, 0.3)}[sens]
+            with st.spinner("Finding and cutting silent gaps..."):
+                rec, msg = pro_remove_silence(cl, nd, ms)
+            ss["clips"][int(idx)] = rec
+            save_workspace_state(checkpoint_label="pro_silence")
+            st.info(msg)
+            st.rerun()
+    with q3:
+        if st.button("↩ Revert to original", width="stretch", key=f"pro_rev_{kk}", disabled=not cl.get("pro_orig_path")):
+            rec, msg = pro_revert_clip(cl)
+            ss["clips"][int(idx)] = rec
+            save_workspace_state(checkpoint_label="pro_revert")
+            st.info(msg)
+            st.rerun()
+
+    o = dict(PRO_DEFAULT_OPTS)
+    t_trim, t_col, t_fx, t_aud = st.tabs(["✂️ Trim & Speed", "🎨 Colour", "✨ Effects", "🔊 Audio"])
+    with t_trim:
+        a, b = st.slider("Keep this part of the clip (seconds)", 0.0, float(dur), (0.0, float(dur)), 0.1, key=f"pro_trim_{kk}")
+        o["trim_start"], o["trim_end"] = a, (b if b < dur - 0.05 else 0.0)
+        o["speed"] = st.select_slider("Speed", [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0], value=1.0,
+                                      format_func=lambda v: f"{v:g}x", key=f"pro_speed_{kk}")
+        o["reverse"] = st.checkbox("Play in reverse", key=f"pro_rev_opt_{kk}")
+        c1, c2 = st.columns(2)
+        with c1:
+            o["fade_in"] = st.slider("Fade in (s)", 0.0, 2.0, 0.0, 0.05, key=f"pro_fi_{kk}")
+        with c2:
+            o["fade_out"] = st.slider("Fade out (s)", 0.0, 2.0, 0.0, 0.05, key=f"pro_fo_{kk}")
+    with t_col:
+        o["look"] = st.selectbox("Colour look", list(PRO_LOOKS.keys()), key=f"pro_look_{kk}")
+        c1, c2 = st.columns(2)
+        with c1:
+            o["brightness"] = st.slider("Brightness", -0.3, 0.3, 0.0, 0.01, key=f"pro_br_{kk}")
+            o["saturation"] = st.slider("Saturation", 0.0, 2.0, 1.0, 0.05, key=f"pro_sat_{kk}")
+        with c2:
+            o["contrast"] = st.slider("Contrast", 0.5, 1.8, 1.0, 0.02, key=f"pro_con_{kk}")
+            o["temperature"] = st.slider("Warm ⟷ Cool", -1.0, 1.0, 0.0, 0.05, key=f"pro_temp_{kk}",
+                                         help="Negative = cooler / blue, positive = warmer / orange.")
+    with t_fx:
+        c1, c2 = st.columns(2)
+        with c1:
+            o["sharpen"] = st.slider("Sharpen", 0.0, 1.0, 0.0, 0.05, key=f"pro_sh_{kk}")
+            o["zoom_pct"] = st.slider("Slow zoom-in (% by the end)", 0, 40, 0, 1, key=f"pro_zoom_{kk}")
+            o["denoise"] = st.checkbox("Clean up video noise", key=f"pro_dn_{kk}")
+        with c2:
+            o["vignette"] = st.checkbox("Vignette", key=f"pro_vig_{kk}")
+            o["grain"] = st.checkbox("Film grain", key=f"pro_gr_{kk}")
+            o["mirror"] = st.checkbox("Mirror (flip left-right)", key=f"pro_mir_{kk}")
+    with t_aud:
+        o["mute"] = st.checkbox("Mute this clip", key=f"pro_mute_{kk}")
+        c1, c2 = st.columns(2)
+        with c1:
+            o["a_volume"] = st.slider("Volume", 0.0, 2.5, 1.0, 0.05, key=f"pro_vol_{kk}")
+            o["a_bass"] = st.slider("Bass boost (dB)", -6, 10, 0, 1, key=f"pro_bass_{kk}")
+        with c2:
+            o["a_loudnorm"] = st.checkbox("Even out loudness (social-media level)", key=f"pro_ln_{kk}")
+            o["a_denoise"] = st.checkbox("Reduce background noise", key=f"pro_adn_{kk}")
+
+    p1, p2 = st.columns([1.0, 1.0])
+    with p1:
+        at = st.slider("Preview frame at (s)", 0.0, float(dur), min(1.0, float(dur)), 0.5, key=f"pro_prev_t_{kk}")
+        if st.button("👁️ Preview colour & effects", width="stretch", key=f"pro_prev_btn_{kk}"):
+            ss["pro_preview_path"] = str(pro_preview_frame(cl, o, at) or "")
+    with p2:
+        pp = ss.get("pro_preview_path")
+        if pp and Path(pp).exists():
+            st.image(pp, caption="Preview of colour & effects (speed, trim, fades and zoom apply on export)", width=260)
+    all_clips = st.checkbox("Apply to ALL clips (same settings)", key=f"pro_all_{kk}")
+    if st.button("✅ Apply edits", type="primary", width="stretch", key=f"pro_apply_{kk}"):
+        targets = list(range(len(clips))) if all_clips else [int(idx)]
+        msgs = []
+        with st.spinner(f"Editing {len(targets)} clip(s)..."):
+            for ti in targets:
+                oo = dict(o)
+                if all_clips:
+                    oo["trim_start"], oo["trim_end"] = 0.0, 0.0
+                rec, msg = pro_edit_clip(ss["clips"][ti], oo)
+                ss["clips"][ti] = rec
+                msgs.append(f"Clip {ti + 1}: {msg}")
+        save_workspace_state(checkpoint_label="pro_edit")
+        st.success(" · ".join(msgs))
+        st.rerun()
+
+
 def sync_auto_clip_count(source_key: str):
     try:
         val = max(1, min(6, int(st.session_state.get(source_key, 2))))
@@ -5527,6 +5973,7 @@ def sync_auto_clip_count(source_key: str):
 
 
 init_state()
+persist_browser_workspace(st.session_state.get("workspace_key", ""))
 
 # ----------------------------- HEADER & NAV -----------------------------
 st.markdown(f"""<div class="hero">
@@ -5563,6 +6010,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**Workspace Code & Resume**")
     st.code(st.session_state["workspace_key"], language=None)
+    st.caption("✅ Auto-saved in this browser — refresh or come back later and your project reopens by itself. The code is only needed on another device.")
     st.text_input(
         "Enter Workspace Code to continue",
         key="workspace_code_input",
@@ -6974,4 +7422,10 @@ if page == "Videos Extracted":
             )
 
     st.divider()
+    render_pro_editor()
+
+    st.divider()
     render_stage7_music()
+
+
+autosave_workspace()
