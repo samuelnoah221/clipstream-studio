@@ -687,6 +687,8 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = st.session_state.get(k, MUSIC_DEFAULTS[k])
     for k in PRESET_STATE_KEYS:
         payload[k] = st.session_state.get(k, PRESET_DEFAULTS[k])
+    for k in SRC_HOOK_KEYS:
+        payload[k] = st.session_state.get(k, SRC_HOOK_DEFAULTS[k])
     return payload
 
 
@@ -1914,18 +1916,19 @@ def _source_scorer(src: dict, key_terms: list[str]):
 def _source_pool(src: dict, d: float, score_fn, seg_starts: list[float], rng: random.Random) -> list[tuple[float, float, float]]:
     """All candidate windows of length d in one source, scored (with a little random noise)."""
     dur = float(src["duration"])
-    d = max(0.5, min(float(d), dur))
-    max_s = max(0.0, dur - d)
-    if max_s <= 0.05:
-        return [(0.0, _floor1(dur), score_fn(0.0, dur) + rng.uniform(0.0, 0.3))]
+    lo_s = max(0.0, min(float(src.get("min_start") or 0.0), max(0.0, dur - 0.8)))   # original hook zone is off limits
+    d = max(0.5, min(float(d), dur - lo_s))
+    max_s = max(lo_s, dur - d)
+    if max_s <= lo_s + 0.05:
+        return [(round(lo_s, 1), _floor1(dur), score_fn(lo_s, dur) + rng.uniform(0.0, 0.3))]
     step = max(0.5, d / 3.0, dur / 700.0)
-    t = rng.uniform(0.0, step)
+    t = lo_s + rng.uniform(0.0, step)
     starts: list[float] = []
     while t <= max_s + 1e-6:
         starts.append(round(min(max_s, t), 1))
         t += step
-    starts.extend([0.0, round(max_s, 1)])
-    starts = [_snap_to_segment_start(s, seg_starts, max_s) for s in starts]
+    starts.extend([round(lo_s, 1), round(max_s, 1)])
+    starts = [max(lo_s, _snap_to_segment_start(s, seg_starts, max_s)) for s in starts]
     pool: list[tuple[float, float, float]] = []
     seen: set[float] = set()
     for s in sorted(set(round(x, 1) for x in starts)):
@@ -1937,7 +1940,7 @@ def _source_pool(src: dict, d: float, score_fn, seg_starts: list[float], rng: ra
             continue
         pool.append((s, e, score_fn(s, e) + rng.uniform(0.0, 0.30)))
     if not pool:
-        pool.append((0.0, _floor1(min(dur, d)), 0.0))
+        pool.append((round(lo_s, 1), _floor1(min(dur, lo_s + d)), 0.0))
     return pool
 
 
@@ -1981,6 +1984,10 @@ def _moments_signature(moments: list[dict]) -> str:
     return "|".join(parts)
 
 
+def _usable_total(sources: list[dict]) -> float:
+    return sum(max(0.0, float(s["duration"]) - float(s.get("min_start") or 0.0)) for s in sources)
+
+
 def _build_mixed_moments(
     sources: list[dict],
     scorers: list,
@@ -1992,7 +1999,7 @@ def _build_mixed_moments(
     rng: random.Random,
 ) -> tuple[list[dict], int]:
     n_src = len(sources)
-    total_avail = sum(float(s["duration"]) for s in sources)
+    total_avail = _usable_total(sources)
     target = round(max(1.0, min(float(target_s), total_avail)), 1)
     n = _choose_part_count(target, moments_per_clip, n_src)
 
@@ -2089,7 +2096,7 @@ def _build_mixed_moments(
             deficit = round(target - cur_total(), 2)
             if deficit < 0.15:
                 break
-            limit_start = max([0.0] + [c["end"] + 0.1 for c in others if c["end"] <= m["start"]])
+            limit_start = max([float(sources[m["k"]].get("min_start") or 0.0)] + [c["end"] + 0.1 for c in others if c["end"] <= m["start"]])
             grow = min(deficit, max(0.0, m["start"] - limit_start))
             if grow > 0.05:
                 m["start"] = min(m["start"], _ceil1(max(limit_start, m["start"] - grow)))
@@ -2148,7 +2155,7 @@ def build_mixed_candidates(
     for idx in range(count):
         picked = None
         best_score = 1e9
-        base_n = _choose_part_count(max(1.0, min(float(target_seconds), sum(float(x["duration"]) for x in sources))), moments_per_clip, len(sources))
+        base_n = _choose_part_count(max(1.0, min(float(target_seconds), _usable_total(sources))), moments_per_clip, len(sources))
         for _attempt in range(40):
             mpc_try = moments_per_clip
             if _attempt >= 14:
@@ -3656,6 +3663,16 @@ def render_stitched_clip(
 
     out_w, out_h = resolve_target_dimensions(aspect, resolution, src_w, src_h)
     audio_cache: dict[str, bool] = {}
+    dims_cache: dict[str, tuple[int, int]] = {}
+
+    def dims_for(path: str) -> tuple[int, int]:
+        if path not in dims_cache:
+            try:
+                pi = probe_video(path)
+                dims_cache[path] = (int(pi.get("width") or src_w), int(pi.get("height") or src_h))
+            except Exception:
+                dims_cache[path] = (int(src_w or 1280), int(src_h or 720))
+        return dims_cache[path]
 
     def has_audio_for(path: str) -> bool:
         if path not in audio_cache:
@@ -3684,7 +3701,11 @@ def render_stitched_clip(
 
             seg_out = ws_dir / f"seg_{idx}_{next(tempfile._get_candidate_names())}.mp4"
             focus = motion_focus_x(m_src, s_v, e_v) if fit_mode == SMART_FIT else None
-            vf_seg = build_frame_stage_filter("0:v", out_w, out_h, aspect, "vseg", fit_mode=fit_mode, crop_x_frac=focus)
+            cover_f = src_hook_cover_filter("0:v", "vcov", *dims_for(m_src))
+            if cover_f:
+                vf_seg = cover_f + ";" + build_frame_stage_filter("vcov", out_w, out_h, aspect, "vseg", fit_mode=fit_mode, crop_x_frac=focus)
+            else:
+                vf_seg = build_frame_stage_filter("0:v", out_w, out_h, aspect, "vseg", fit_mode=fit_mode, crop_x_frac=focus)
             af_seg = (
                 f"anullsrc=r=44100:cl=stereo:d={seg_d:.2f},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]"
                 if (mute_original or not src_has_audio)
@@ -4036,7 +4057,8 @@ def loaded_total_duration() -> float:
     total = 0.0
     for s in _mix_slots():
         try:
-            total += float((s.get("info") or {}).get("duration") or 0)
+            d_s = float((s.get("info") or {}).get("duration") or 0)
+            total += max(0.0, d_s - src_hook_skip_seconds(d_s))
         except (TypeError, ValueError):
             pass
     return total
@@ -4048,7 +4070,8 @@ def _plan_key() -> str:
     return (
         f"{round(_clamp_secs(ss.get('auto_clip_seconds'), 30.0), 2)}#"
         f"{int(ss.get('auto_clip_count') or 2)}#{int(ss.get('moments_per_clip') or 0)}#"
-        f"{ss.get('moment_order')}#{bool(ss.get('mix_all_videos', True))}#{paths}"
+        f"{ss.get('moment_order')}#{bool(ss.get('mix_all_videos', True))}#"
+        f"{bool(ss.get('src_hook_remove', True))}#{ss.get('src_hook_skip_s')}#{own_hook_text()}#{paths}"
     )
 
 
@@ -4081,6 +4104,7 @@ def _gather_sources() -> list[dict]:
             "path": p,
             "name": sl.get("name") or Path(p).name,
             "duration": _floor1(dur),
+            "min_start": src_hook_skip_seconds(dur),
             "energy": energy,
             "motion": motion,
             "transcript": sl.get("transcript"),
@@ -4134,7 +4158,7 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
         allow_overlap=bool(ss.get("allow_overlap_windows", False)),
         analysis=ss.get("brief_analysis"),
         custom_hook=str(ss.get("custom_hook_fallback") or ""),
-        force_custom_hook=bool(ss.get("force_custom_hook", False)),
+        force_custom_hook=bool(ss.get("force_custom_hook", False)) or bool(own_hook_text()),
         title_offset=len(ss.get("clips") or []),
         moments_per_clip=mpc,
         order_mode=str(ss.get("moment_order") or ""),
@@ -4222,6 +4246,8 @@ def init_state():
     for k, v in MUSIC_DEFAULTS.items():
         defaults.setdefault(k, v)
     for k, v in PRESET_DEFAULTS.items():
+        defaults.setdefault(k, v)
+    for k, v in SRC_HOOK_DEFAULTS.items():
         defaults.setdefault(k, v)
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -5152,6 +5178,143 @@ PRESET_DEFAULTS = {
 PRESET_STATE_KEYS = list(PRESET_DEFAULTS.keys())
 STATE_FIELDS += PRESET_STATE_KEYS
 
+
+# ======================= REMOVE ORIGINAL HOOKS (used while extracting) =======================
+# Videos downloaded from different places usually carry THEIR OWN hook (banner / opening line).
+# While extracting, this feature (1) never picks footage from the opening seconds of any source video,
+# (2) can blur or black-out the area where the old banner sits, and (3) makes the hook banner on every
+# clip YOUR hook (the one typed in "Your custom hook"), so the final clip only shows your hook.
+SRC_HOOK_DEFAULTS = {
+    "src_hook_remove": True,
+    "src_hook_skip_s": 8.0,
+    "src_hook_cover": False,
+    "src_hook_cover_pos": "Top",
+    "src_hook_cover_pct": 22,
+    "src_hook_cover_style": "Blur",
+}
+SRC_HOOK_COVER_POSITIONS = ["Top", "Upper third", "Center", "Bottom"]
+SRC_HOOK_COVER_STYLES = ["Blur", "Solid black"]
+SRC_HOOK_KEYS = list(SRC_HOOK_DEFAULTS.keys())
+STATE_FIELDS += SRC_HOOK_KEYS
+
+
+def src_hook_skip_seconds(duration: float) -> float:
+    """Seconds at the start of a source video that are never used (the original hook lives there)."""
+    ss = st.session_state
+    if not ss.get("src_hook_remove", True):
+        return 0.0
+    try:
+        want = float(ss.get("src_hook_skip_s", 8.0) or 0.0)
+    except (TypeError, ValueError):
+        want = 8.0
+    want = max(0.0, min(60.0, want))
+    dur = max(0.0, float(duration or 0.0))
+    cap = max(0.0, min(dur * 0.4, dur - 3.0))   # short videos: always keep enough footage to work with
+    return round(min(want, cap), 1)
+
+
+def src_hook_cover_filter(in_label: str, out_label: str, src_w: int, src_h: int) -> str | None:
+    """Filter chunk that blurs / blacks out the band where the source's old hook banner sits."""
+    ss = st.session_state
+    if not (ss.get("src_hook_remove", True) and ss.get("src_hook_cover", False)):
+        return None
+    try:
+        pct = max(8, min(45, int(ss.get("src_hook_cover_pct", 22))))
+    except (TypeError, ValueError):
+        pct = 22
+    h = max(2, int(src_h or 720))
+    band_h = max(8, (int(h * pct / 100.0) // 2) * 2)
+    pos = str(ss.get("src_hook_cover_pos") or "Top")
+    if pos.startswith("Upper"):
+        y = (int(h * 0.12) // 2) * 2
+    elif pos.startswith("Center"):
+        y = ((h - band_h) // 4) * 2
+    elif pos.startswith("Bottom"):
+        y = h - band_h
+    else:
+        y = 0
+    y = max(0, min(h - band_h, y))
+    if str(ss.get("src_hook_cover_style") or "Blur").startswith("Solid"):
+        return f"[{in_label}]drawbox=x=0:y={y}:w=iw:h={band_h}:color=black@1:t=fill[{out_label}]"
+    return (
+        f"[{in_label}]split[{out_label}_a][{out_label}_b];"
+        f"[{out_label}_b]crop=iw:{band_h}:0:{y},gblur=sigma=28:steps=2,eq=brightness=-0.10[{out_label}_c];"
+        f"[{out_label}_a][{out_label}_c]overlay=0:{y}[{out_label}]"
+    )
+
+
+def own_hook_text() -> str:
+    """YOUR hook (from 'Your custom hook') when the remove-original-hooks feature is on, else ''."""
+    ss = st.session_state
+    if not ss.get("src_hook_remove", True):
+        return ""
+    return normalize_english_subtitle_text(str(ss.get("custom_hook_fallback") or ""))[:64]
+
+
+def cand_hook_key(cand: dict, idx: int) -> str:
+    """Per-clip hook box key. It changes when YOUR hook text changes, so the boxes pick up the new hook."""
+    own = own_hook_text()
+    tag = (re.sub(r"[^a-z0-9]", "", own.lower())[:24] + str(len(own))) if own else "auto"
+    return f"sec3_cand_hook_{cand.get('cid', idx)}_{tag}"
+
+
+def render_src_hook_panel(prefix: str = "sh", slots: list[dict] | None = None) -> None:
+    ss = st.session_state
+    for k, v in SRC_HOOK_DEFAULTS.items():
+        if ss.get(k) is None:
+            ss[k] = v
+    ss["src_hook_skip_s"] = float(ss["src_hook_skip_s"])
+    ss["src_hook_cover_pct"] = int(ss["src_hook_cover_pct"])
+    if ss.get("src_hook_cover_pos") not in SRC_HOOK_COVER_POSITIONS:
+        ss["src_hook_cover_pos"] = SRC_HOOK_COVER_POSITIONS[0]
+    if ss.get("src_hook_cover_style") not in SRC_HOOK_COVER_STYLES:
+        ss["src_hook_cover_style"] = SRC_HOOK_COVER_STYLES[0]
+
+    with st.expander("🧹 Remove the hooks already in my videos · use ONLY my hook", expanded=bool(ss.get("src_hook_remove"))):
+        st.caption(
+            "Videos from different places each come with their own hook. Turn this on and the extractor skips that opening part "
+            "of every video, can hide the old banner, and puts YOUR hook on every clip."
+        )
+        st.checkbox("Remove original hooks while extracting", key="src_hook_remove")
+        if not ss.get("src_hook_remove"):
+            return
+        st.slider(
+            "Original hook length (seconds cut from the start of EVERY source video)",
+            0.0, 30.0, step=0.5, key="src_hook_skip_s",
+            help="Clips are never taken from this opening part. Set it a little longer than the hook in your videos.",
+        )
+        st.checkbox(
+            "Also hide the old hook banner (only if it stays on screen after the opening)",
+            key="src_hook_cover",
+            help="Blurs or blacks out one band of every source frame, for the whole clip.",
+        )
+        if ss.get("src_hook_cover"):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.selectbox("Where is the old banner?", SRC_HOOK_COVER_POSITIONS, key="src_hook_cover_pos")
+            with c2:
+                st.slider("Band height (% of video height)", 8, 45, key="src_hook_cover_pct")
+            with c3:
+                st.selectbox("Hide it with", SRC_HOOK_COVER_STYLES, key="src_hook_cover_style")
+        for sl in slots or []:
+            d = float((sl.get("info") or {}).get("duration") or 0.0)
+            if d <= 0:
+                continue
+            sk = src_hook_skip_seconds(d)
+            note = f"first **{sk:.1f}s** skipped"
+            if sk + 0.05 < float(ss.get("src_hook_skip_s", 8.0)):
+                note += " (shortened so this short video keeps enough footage)"
+            st.caption(f"• {str(sl.get('name') or 'video')[:34]} · {fmt_time(d)} · {note}")
+        mine = own_hook_text()
+        if mine:
+            st.success(f"Every clip will carry YOUR hook: “{mine}”. You can still edit it per clip below.")
+        else:
+            st.info(
+                "No custom hook typed yet. Each clip gets its own new hook written from its own moments (never the old one). "
+                "To put the SAME hook of yours on every clip, type it in **Your custom hook** at the top."
+            )
+# ===================== END REMOVE ORIGINAL HOOKS =====================
+
 SFW_STEMS = ["fuck", "shit", "bitch", "dick", "cock", "pussy", "porn", "sex", "nude", "naked", "tits", "boob",
              "slut", "whore", "orgasm", "blowjob", "horny", "nsfw", "bastard"]
 SFW_EXACT = ["cum", "anal", "ass", "tit"]
@@ -5283,6 +5446,9 @@ def snapshot_preset_meta() -> dict:
         "sfw_censor": bool(ss.get("sfw_censor")),
         "edit_version": ss.get("edit_version"),
         "hook_seconds": hook_banner_seconds(ss.get("hook_banner_scope")),
+        "src_hook_removed": bool(ss.get("src_hook_remove", True)),
+        "src_hook_skip_s": float(ss.get("src_hook_skip_s", 8.0) or 0.0) if ss.get("src_hook_remove", True) else 0.0,
+        "src_hook_covered": bool(ss.get("src_hook_remove", True) and ss.get("src_hook_cover", False)),
     }
 
 
@@ -6906,6 +7072,7 @@ if page == "Campaign & Auto-Clipper":
                 if not u_l and not o_l:
                     st.caption("No spots used yet.")
 
+        render_src_hook_panel("s3", mix_slots_now)
         with st.expander("🎨 Look Studio · logo, hook banner & captions (size, position, bold, colours, preview)", expanded=False):
             render_look_studio("s3")
         with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
@@ -6949,9 +7116,9 @@ if page == "Campaign & Auto-Clipper":
                 st.caption("♻️ Most fresh footage is already used, so this pick reuses the least-used spots in a new combination.")
             edited_hook = st.text_input(
                 f"Hook banner for {cand.get('title', f'Mix Stitch #{idx+1}')} (edit anytime before stitching)",
-                value=cand.get("hook", ""),
+                value=own_hook_text() or cand.get("hook", ""),
                 max_chars=64,
-                key=f"sec3_cand_hook_{cand.get('cid', idx)}",
+                key=cand_hook_key(cand, idx),
             )
             cand["hook"] = edited_hook
 
@@ -6999,7 +7166,7 @@ if page == "Campaign & Auto-Clipper":
                     m.get("text") or transcript_slice(transcripts_map.get(m.get("source")), float(m["start"]), float(m["end"]))
                     for m in moments
                 ))
-                raw_cand_hook = (st.session_state.get(f"sec3_cand_hook_{cand.get('cid', idx)}") or cand.get("hook") or "").strip()
+                raw_cand_hook = (st.session_state.get(cand_hook_key(cand, idx)) or cand.get("hook") or "").strip()
                 if st.session_state.get("force_custom_hook") and (st.session_state.get("custom_hook_fallback") or "").strip():
                     raw_cand_hook = st.session_state.get("custom_hook_fallback", "").strip()
                 final_hook = normalize_english_subtitle_text(raw_cand_hook) or pick_good_hook(
