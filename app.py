@@ -6582,6 +6582,15 @@ def _drive_next_request(page: str, base_url: str):
     return None
 
 
+def _drive_snip(page: str) -> str:
+    t = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
+    body = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page, flags=re.S | re.I)
+    body = html.unescape(re.sub(r"<[^>]+>", " ", body))
+    body = re.sub(r"\s+", " ", body).strip()
+    head = (html.unescape(t.group(1)).strip() + " - ") if t else ""
+    return (head + body)[:170]
+
+
 def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path, str]:
     """Download a public Google Drive file to dest_dir. Returns (saved_path, original_file_name)."""
     import requests
@@ -6589,19 +6598,23 @@ def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path
     sess.headers.update(_DRIVE_HEADERS)
     resp = None
     problems: set[str] = set()
+    diag: list[str] = []
     for base in DRIVE_DOWNLOAD_URLS:
         url, params = base, {"id": file_id, "export": "download", "confirm": "t"}
         for _hop in range(4):
             try:
                 r = sess.get(url, params=params, stream=True, timeout=(20, 120), allow_redirects=True)
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 problems.add("network")
+                diag.append(f"{base.split('//')[-1][:32]}: {type(exc).__name__}")
                 break
             if r.status_code in (401, 403, 404):
+                diag.append(f"{base.split('//')[-1][:32]}: HTTP {r.status_code}")
                 r.close()
                 problems.add("denied")
                 break
             if r.status_code >= 400:
+                diag.append(f"{base.split('//')[-1][:32]}: HTTP {r.status_code}")
                 r.close()
                 problems.add("other")
                 break
@@ -6616,6 +6629,7 @@ def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path
                 url, params = nxt
                 continue
             low = page.lower()
+            diag.append(f"{base.split('//')[-1][:32]}: Google page says \"{_drive_snip(page)}\"")
             if "too many users have viewed or downloaded" in low:
                 problems.add("quota")
             elif "accounts.google.com" in final_url or "sign in" in low[:6000]:
@@ -6626,15 +6640,33 @@ def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path
         if resp is not None:
             break
     if resp is None:
+        try:
+            import gdown  # optional second method; used only if installed
+            tmp_dir = dest_dir / f"gd_{uuid.uuid4().hex[:8]}"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            got = gdown.download(id=file_id, output=str(tmp_dir) + os.sep, quiet=True)
+            if got and Path(got).exists() and Path(got).stat().st_size > 0:
+                ext = Path(got).suffix.lower() if Path(got).suffix.lower() in VIDEO_EXTS else ".mp4"
+                final = dest_dir / f"drive_{uuid.uuid4().hex[:10]}{ext}"
+                shutil.move(str(got), str(final))
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return final, Path(got).name
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            diag.append("gdown: no file returned")
+        except ImportError:
+            pass
+        except Exception as exc:
+            diag.append(f"gdown: {str(exc)[:120]}")
+        more = (" Details: " + " | ".join(diag)) if diag else ""
         if "denied" in problems:
             raise RuntimeError("Google Drive will not give this file to the app. Open the video in Drive, tap Share, set General access to "
-                               "'Anyone with the link' (Viewer), and paste that link again.")
+                               "'Anyone with the link' (Viewer), and paste that link again." + more)
         if "quota" in problems:
             raise RuntimeError("Google Drive is limiting downloads of this file right now (it says too many people downloaded it). "
-                               "Wait a while, or make a copy in your own Drive and share the copy.")
+                               "Wait a while, or make a copy in your own Drive and share the copy." + more)
         if "network" in problems:
-            raise RuntimeError("Could not reach Google Drive. Check the connection and try again.")
-        raise RuntimeError("Google Drive did not hand over a video for this link. Check that it points to a video file shared with 'Anyone with the link'.")
+            raise RuntimeError("Could not reach Google Drive. Check the connection and try again." + more)
+        raise RuntimeError("Google Drive did not hand over a video for this link. Check that it points to a video file shared with 'Anyone with the link'." + more)
 
     total = int(resp.headers.get("content-length") or 0)
     fname = _drive_filename(resp.headers, f"drive_{file_id[:8]}.mp4")
