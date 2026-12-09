@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import gc
 import html
 import io
@@ -6514,6 +6515,904 @@ def sync_auto_clip_count(source_key: str):
 init_state()
 persist_browser_workspace(st.session_state.get("workspace_key", ""))
 
+# ----------------------------- GOOGLE DRIVE IMPORT: LINK -> VIDEO (auto-shrink big files) --------
+# Paste a Google Drive share link ("Anyone with the link"). The app downloads the video.
+#   * 2 GB or smaller  -> loaded as a normal source video.
+#   * bigger than 2 GB -> either compressed to under 800 MB, or cut into 5+ parts (each under 800 MB).
+DRIVE_BIG_MB = 2048          # above this size the video is shrunk / cut
+DRIVE_TARGET_MB = 800        # every result is kept under this size
+DRIVE_MIN_PARTS = 5
+DRIVE_MODE_COMPRESS = "🗜️ Compress it to under 800 MB"
+DRIVE_MODE_SPLIT = "✂️ Cut it into 5 parts (each under 800 MB)"
+DRIVE_DOWNLOAD_URL = "https://drive.usercontent.google.com/download"
+
+
+def drive_file_id(link: str) -> tuple[str | None, str]:
+    """Pull the file id out of a Google Drive link. Returns (file_id, problem_text)."""
+    from urllib.parse import urlparse
+    link = (link or "").strip()
+    if not link:
+        return None, "Paste a Google Drive link first."
+    host = urlparse(link if "://" in link else "https://" + link).netloc.lower()
+    if not (host.endswith("drive.google.com") or host.endswith("docs.google.com") or host.endswith("drive.usercontent.google.com")):
+        return None, "That is not a Google Drive link. This box only accepts drive.google.com links."
+    if "/folders/" in link:
+        return None, "That link is a whole folder. Open the video itself in Drive, tap Share, and paste that video's link."
+    for pat in (r"/file/d/([A-Za-z0-9_-]{10,})", r"/d/([A-Za-z0-9_-]{10,})", r"[?&]id=([A-Za-z0-9_-]{10,})"):
+        m = re.search(pat, link)
+        if m:
+            return m.group(1), ""
+    return None, "Could not find the file id in that link. Use the Share link of the video (it looks like drive.google.com/file/d/.../view)."
+
+
+def _drive_filename(headers, fallback: str) -> str:
+    from urllib.parse import unquote
+    cd = headers.get("content-disposition", "") or ""
+    name = ""
+    m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
+    if m:
+        name = unquote(m.group(1))
+    else:
+        m = re.search(r'filename="?([^";]+)"?', cd, re.I)
+        if m:
+            name = m.group(1)
+    name = Path(name.strip()).name
+    return name or fallback
+
+
+def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path, str]:
+    """Download a public Google Drive file to dest_dir. Returns (saved_path, original_file_name)."""
+    import requests
+    sess = requests.Session()
+    url = DRIVE_DOWNLOAD_URL
+    params: dict = {"id": file_id, "export": "download", "confirm": "t"}
+    resp = None
+    for _ in range(3):
+        resp = sess.get(url, params=params, stream=True, timeout=(20, 120), allow_redirects=True)
+        if resp.status_code in (401, 403, 404):
+            resp.close()
+            raise RuntimeError("Google Drive refused the link. Open the video in Drive, tap Share, set General access to "
+                               "'Anyone with the link' (Viewer), then paste the link again.")
+        resp.raise_for_status()
+        if "text/html" not in (resp.headers.get("content-type") or "").lower():
+            break
+        page = resp.content[:600000].decode("utf-8", "ignore")
+        resp.close()
+        low = page.lower()
+        if "quota exceeded" in low or "too many users" in low:
+            raise RuntimeError("Google Drive says this file reached its download limit for today. Try again later, "
+                               "or make a copy in your own Drive and share that copy.")
+        form = re.search(r'<form[^>]+action="([^"]+)"', page)
+        if not form:
+            raise RuntimeError("Google Drive did not hand over the video. Make sure the link is shared with "
+                               "'Anyone with the link' and that it points to a video file.")
+        url = html.unescape(form.group(1))
+        params = {k: html.unescape(v) for k, v in re.findall(r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"', page)}
+    else:
+        raise RuntimeError("Could not get past Google's confirmation page. Try again in a minute.")
+
+    total = int(resp.headers.get("content-length") or 0)
+    fname = _drive_filename(resp.headers, f"drive_{file_id[:8]}.mp4")
+    ext = Path(fname).suffix.lower()
+    if ext not in VIDEO_EXTS:
+        ext = ".mp4"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    avail = free_disk_mb(dest_dir)
+    if total and avail >= 0 and total / 1048576.0 > avail - 300:
+        resp.close()
+        raise RuntimeError(f"Not enough free space ({avail:.0f} MB) to download {total / 1048576.0:.0f} MB.")
+    out = dest_dir / f"drive_{uuid.uuid4().hex[:10]}{ext}"
+    written = 0
+    try:
+        with out.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=8 * 1024 * 1024):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                written += len(chunk)
+                if progress_cb:
+                    progress_cb(written, total)
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise
+    finally:
+        resp.close()
+    if written == 0:
+        out.unlink(missing_ok=True)
+        raise RuntimeError("The download came back empty.")
+    return out, fname
+
+
+def _ffmpeg_progress(cmd: list[str], duration: float, cb=None) -> None:
+    """Run ffmpeg and report 0..1 progress. cmd[0] must be 'ffmpeg'."""
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(["ffmpeg", "-nostdin", "-nostats", "-progress", "pipe:1"] + cmd[1:],
+                                stdout=subprocess.PIPE, stderr=errf, text=True)
+        try:
+            for line in proc.stdout:
+                if line.startswith(("out_time_us=", "out_time_ms=")):
+                    try:
+                        t = float(line.split("=", 1)[1]) / 1_000_000.0
+                    except ValueError:
+                        continue
+                    if cb:
+                        cb(max(0.0, min(1.0, t / max(duration, 0.1))))
+            proc.wait()
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.returncode != 0:
+            errf.seek(0)
+            raise RuntimeError("FFmpeg failed: " + errf.read().decode("utf-8", "ignore")[-1000:])
+
+
+def compress_video_to_mb(src: str | Path, out_path: str | Path, limit_mb: float = DRIVE_TARGET_MB,
+                         progress_cb=None, start: float | None = None, length: float | None = None) -> Path:
+    """Re-encode so the file is at most limit_mb. Lowers resolution only as far as the size needs."""
+    src, out_path = Path(src), Path(out_path)
+    info = probe_video(str(src))
+    dur = max(1.0, float(length if length else info["duration"]))
+    audio_k = 96 if info.get("has_audio") else 0
+    short_side = min(int(info.get("width") or 0), int(info.get("height") or 0)) or 1080
+    last_err = ""
+    for factor in (0.88, 0.70):
+        v_k = int(limit_mb * factor * 8388.608 / dur - audio_k)
+        if v_k < 120:
+            raise RuntimeError("This video is too long to fit under the size limit in one file. Use the 'cut into parts' option instead.")
+        cap = 480 if v_k < 600 else 720 if v_k < 1500 else 1080 if v_k < 4000 else 0
+        vf: list[str] = []
+        if cap and short_side > cap:
+            vf = ["-vf", f"scale=w='if(gt(iw,ih),-2,{cap})':h='if(gt(iw,ih),{cap},-2)'"]
+        cmd = ["ffmpeg", "-y"]
+        if start is not None:
+            cmd += ["-ss", str(start)]
+        cmd += ["-i", str(src)]
+        if length is not None:
+            cmd += ["-t", str(length)]
+        cmd += vf + ["-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{v_k}k", "-maxrate", f"{int(v_k * 1.25)}k",
+                     "-bufsize", f"{int(v_k * 2.5)}k", "-pix_fmt", "yuv420p"]
+        cmd += ["-c:a", "aac", "-b:a", "96k"] if audio_k else ["-an"]
+        cmd += ["-movflags", "+faststart", str(out_path)]
+        out_path.unlink(missing_ok=True)
+        _ffmpeg_progress(cmd, dur, progress_cb)
+        if out_path.exists() and out_path.stat().st_size / 1048576.0 <= limit_mb:
+            return out_path
+        last_err = "result was still too big"
+    out_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Could not get the video under {limit_mb:.0f} MB ({last_err}).")
+
+
+def split_video_under_mb(src: str | Path, out_dir: Path, stem: str, limit_mb: float = DRIVE_TARGET_MB,
+                         min_parts: int = DRIVE_MIN_PARTS, progress_cb=None) -> list[dict]:
+    """Cut into equal-time parts (at least min_parts), each at most limit_mb."""
+    src = Path(src)
+    info = probe_video(str(src))
+    dur = max(1.0, float(info["duration"]))
+    size_mb = src.stat().st_size / 1048576.0
+    n = max(int(min_parts), int(math.ceil(size_mb / (limit_mb * 0.8))))
+    seg = dur / n
+    tag = uuid.uuid4().hex[:6]
+    stem = safe_name(stem) or "video"
+    parts: list[dict] = []
+    try:
+        for i in range(n):
+            start = round(i * seg, 3)
+            length = round(seg if i < n - 1 else max(0.5, dur - start), 3)
+            out = out_dir / f"{stem}_part{i + 1}of{n}_{tag}.mp4"
+
+            def _cb(frac: float, i=i):
+                if progress_cb:
+                    progress_cb((i + frac) / n, i + 1, n)
+
+            copied = False
+            try:
+                _ffmpeg_progress(["ffmpeg", "-y", "-ss", str(start), "-i", str(src), "-t", str(length),
+                                  "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out)],
+                                 length, _cb)
+                copied = out.exists() and out.stat().st_size > 0
+            except RuntimeError:
+                copied = False
+            if copied and out.stat().st_size / 1048576.0 > limit_mb:
+                big = out.with_name(out.stem + "_big.mp4")
+                out.rename(big)
+                try:
+                    compress_video_to_mb(big, out, limit_mb, _cb)
+                finally:
+                    big.unlink(missing_ok=True)
+            elif not copied:
+                out.unlink(missing_ok=True)
+                compress_video_to_mb(src, out, limit_mb, _cb, start=start, length=length)
+            pinfo = probe_video(str(out))
+            parts.append({"part_num": i + 1, "total_parts": n, "name": out.name, "path": str(out), "info": pinfo,
+                          "size_mb": round(out.stat().st_size / 1048576.0, 1)})
+    except Exception:
+        for p in parts:
+            Path(p["path"]).unlink(missing_ok=True)
+        raise
+    return parts
+
+
+def add_source_video_slot(name: str, path: str | Path) -> bool:
+    """Put a video file into the next free source-video slot (same as uploading it). False if all slots are full."""
+    ss = st.session_state
+    slots = list(ss.get("source_videos") or [])
+    if len(slots) >= MAX_SOURCE_VIDEOS:
+        return False
+    info = probe_video(str(path))
+    slots.append(_make_video_slot(name=name, path=str(path), info=info))
+    ss["source_videos"] = slots
+    ss["active_video_idx"] = len(slots) - 1
+    sync_active_video_to_legacy_keys()
+    ss["campaign_feedback"] = None
+    save_workspace_state(checkpoint_label="drive_video_loaded")
+    return True
+
+
+def _drive_fetch_and_prepare(link: str, mode: str) -> None:
+    ss = st.session_state
+    fid, problem = drive_file_id(link)
+    if not fid:
+        st.error(problem)
+        return
+    if not ffmpeg_ready():
+        st.error("FFmpeg is not available, so videos cannot be checked or shrunk.")
+        return
+    if len(ss.get("source_videos") or []) >= MAX_SOURCE_VIDEOS and mode != DRIVE_MODE_SPLIT:
+        st.warning(f"All {MAX_SOURCE_VIDEOS} video slots are full. Remove one first.")
+        return
+    ws_dir = workspace_dir(ss.get("workspace_key", "default"))
+    bar = st.progress(0, text="Connecting to Google Drive...")
+    state = {"last": -1}
+
+    def dl_cb(done: int, total: int) -> None:
+        pct = int(done * 100 / total) if total else 0
+        if pct != state["last"] or not total:
+            state["last"] = pct
+            bar.progress(min(100, pct), text=f"Downloading from Google Drive: {done / 1048576.0:.0f} MB" + (f" of {total / 1048576.0:.0f} MB" if total else ""))
+
+    path: Path | None = None
+    result_path: Path | None = None
+    try:
+        path, fname = drive_download(fid, ws_dir, dl_cb)
+        bar.progress(100, text="Checking the video...")
+        info = probe_video(str(path))
+        if info["duration"] <= 0 or info["width"] <= 0:
+            raise RuntimeError("That file is not a video FFmpeg can read.")
+        size_mb = path.stat().st_size / 1048576.0
+        stem = Path(fname).stem or "drive_video"
+        if size_mb <= DRIVE_BIG_MB:
+            result_path = path
+            path = None
+            if not add_source_video_slot(fname, result_path):
+                st.warning(f"All {MAX_SOURCE_VIDEOS} video slots are full. Remove one first.")
+                result_path.unlink(missing_ok=True)
+                return
+            ss["drive_msg"] = ("success", f"Loaded **{fname}** from Google Drive ({size_mb:.0f} MB, no shrinking needed).")
+        else:
+            avail = free_disk_mb(ws_dir)
+            if mode == DRIVE_MODE_SPLIT and avail >= 0 and avail < size_mb * 1.05 + 200:
+                raise RuntimeError(f"Not enough free space to cut a {size_mb / 1024:.1f} GB video ({avail:.0f} MB free).")
+            if mode == DRIVE_MODE_COMPRESS:
+                def c_cb(frac: float) -> None:
+                    bar.progress(int(frac * 100), text=f"Compressing {size_mb / 1024:.1f} GB video to under {DRIVE_TARGET_MB} MB: {int(frac * 100)}%")
+                out = ws_dir / f"{safe_name(stem)}_compressed_{uuid.uuid4().hex[:6]}.mp4"
+                result_path = compress_video_to_mb(path, out, DRIVE_TARGET_MB, c_cb)
+                new_mb = result_path.stat().st_size / 1048576.0
+                path.unlink(missing_ok=True)
+                path = None
+                if not add_source_video_slot(stem + "_compressed.mp4", result_path):
+                    ss["drive_parts"] = [{"part_num": 1, "total_parts": 1, "name": result_path.name, "path": str(result_path),
+                                          "info": probe_video(str(result_path)), "size_mb": round(new_mb, 1)}]
+                    ss["drive_msg"] = ("warning", "Compressed, but all video slots are full. Remove one, then load it below.")
+                else:
+                    ss["drive_msg"] = ("success", f"**{fname}** was {size_mb / 1024:.1f} GB. Compressed to {new_mb:.0f} MB and loaded.")
+            else:
+                def s_cb(frac: float, i: int, n: int) -> None:
+                    bar.progress(int(frac * 100), text=f"Cutting into parts: part {i} of {n}")
+                parts = split_video_under_mb(path, ws_dir, stem, DRIVE_TARGET_MB, DRIVE_MIN_PARTS, s_cb)
+                path.unlink(missing_ok=True)
+                path = None
+                ss["drive_parts"] = parts
+                ss["drive_msg"] = ("success", f"**{fname}** was {size_mb / 1024:.1f} GB. It is now {len(parts)} parts, each under {DRIVE_TARGET_MB} MB. "
+                                              "Pick the part(s) to load below.")
+        bar.empty()
+        st.rerun()
+    except Exception as exc:
+        bar.empty()
+        if path is not None:
+            path.unlink(missing_ok=True)
+        st.error(f"Google Drive video error: {exc}")
+
+
+def render_drive_import() -> None:
+    ss = st.session_state
+    with st.expander("☁️ Get a video from Google Drive (paste a link)", expanded=bool(ss.get("drive_parts") or ss.get("drive_msg"))):
+        st.caption("Share the video in Drive as **Anyone with the link**, then paste the link here. "
+                   f"Videos up to {DRIVE_BIG_MB // 1024} GB load as they are. Bigger ones are shrunk so every file is under {DRIVE_TARGET_MB} MB.")
+        msg = ss.pop("drive_msg", None)
+        if msg:
+            (st.success if msg[0] == "success" else st.warning)(msg[1])
+        link = st.text_input("Google Drive video link", key="drive_link", placeholder="https://drive.google.com/file/d/…/view?usp=sharing")
+        mode = st.radio(f"If the video is bigger than {DRIVE_BIG_MB // 1024} GB", [DRIVE_MODE_COMPRESS, DRIVE_MODE_SPLIT],
+                        key="drive_big_mode", horizontal=True)
+        st.caption("Compress keeps it as one video (a bit lower quality). Cut keeps full quality but gives you several parts to load one by one.")
+        if st.button("☁️ Get video from Drive", type="primary", key="drive_go", disabled=not (link or "").strip()):
+            _drive_fetch_and_prepare(link, mode)
+
+        parts = [p for p in (ss.get("drive_parts") or []) if Path(p["path"]).exists()]
+        ss["drive_parts"] = parts
+        if parts:
+            free_slots = MAX_SOURCE_VIDEOS - len(ss.get("source_videos") or [])
+            st.markdown(f"**Parts ready ({len(parts)})** · {free_slots} free video slot(s). Load a part to use it, then come back for the next.")
+            for p in parts:
+                c1, c2 = st.columns([3, 1.2])
+                with c1:
+                    st.write(f"**Part {p['part_num']} of {p['total_parts']}** · {fmt_time(p['info'].get('duration', 0))} · {p['size_mb']} MB")
+                with c2:
+                    if st.button("Load this part", key=f"drive_load_{p['name']}", width="stretch", disabled=free_slots <= 0):
+                        try:
+                            if add_source_video_slot(p["name"], p["path"]):
+                                ss["drive_parts"] = [q for q in parts if q["path"] != p["path"]]
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not load part: {exc}")
+            if st.button("🗑️ Throw away the remaining parts", key="drive_parts_clear"):
+                for p in parts:
+                    Path(p["path"]).unlink(missing_ok=True)
+                ss["drive_parts"] = []
+                st.rerun()
+
+
+# ----------------------------- CLIP THEATRE: WATCH WITH CAPTIONS --------
+# "Watch & Review" is for looking at finished clips (with their captions on the video).
+# "Edit & Export" holds every editing tool (zoom, trim, colour, hook, music...).
+WATCH_MODE = "▶ Watch & Review"
+EDIT_MODE = "✏️ Edit & Export"
+VIEWER_EMBED_MAX_MB = 30  # bigger files use Streamlit's own player (still has a CC button)
+
+
+def _vtt_time(seconds: float) -> str:
+    total_ms = max(0, int(round(float(seconds or 0) * 1000.0)))
+    h, rem = divmod(total_ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def _vtt_from_cues(cues: list) -> str:
+    out = ["WEBVTT", ""]
+    for a, b, t in cues or []:
+        txt = "\n".join(ln.strip() for ln in str(t).splitlines() if ln.strip())
+        if txt and float(b) > float(a):
+            out += [f"{_vtt_time(a)} --> {_vtt_time(b)}", txt, ""]
+    return "\n".join(out)
+
+
+def _srt_from_cues(cues: list) -> str:
+    blocks, n = [], 1
+    for a, b, t in cues or []:
+        txt = "\n".join(ln.strip() for ln in str(t).splitlines() if ln.strip())
+        if txt and float(b) > float(a):
+            blocks.append(f"{n}\n{fmt_srt_time(a)} --> {fmt_srt_time(b)}\n{txt}\n")
+            n += 1
+    return "\n".join(blocks)
+
+
+def clip_viewer_cues(cl: dict) -> tuple[list, str]:
+    """Caption lines for a clip, timed from 00:00 of the clip. Returns (cues, where_they_came_from)."""
+    path = cl.get("path") or ""
+    try:
+        info = probe_video(path)
+        dur = float(info.get("duration") or 0.0) or max(1.0, float(cl.get("end", 10)) - float(cl.get("start", 0)))
+        w, h = int(info.get("width") or 720), int(info.get("height") or 1280)
+    except Exception:
+        dur, w, h = max(1.0, float(cl.get("end", 10) or 10) - float(cl.get("start", 0) or 0)), 720, 1280
+    for key, label in (("external_srt_path", "your uploaded SRT"), ("srt_path", "the clip's subtitle file")):
+        p = cl.get(key)
+        if p and Path(p).exists():
+            try:
+                cues = [(a, min(b, dur), t) for a, b, t in parse_srt_file(p) if a < dur]
+                if cues:
+                    return cues, label
+            except Exception:
+                pass
+    try:
+        cues = [(float(a), float(b), str(t)) for a, b, *rest in [(c[0], c[1], c[2]) for c in _auto_cues_for_clip(cl, dur, w, h)]
+                for t in [rest[0]] if float(a) < dur]
+        if cues:
+            return cues, "the speech transcript"
+    except Exception:
+        pass
+    return [], ""
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _clip_poster_bytes(path: str, mtime: float) -> bytes | None:
+    out = Path(tempfile.gettempdir()) / f"cs_poster_{uuid.uuid4().hex}.jpg"
+    try:
+        for at in ("0.6", "0"):
+            res = run_cmd(["ffmpeg", "-y", "-ss", at, "-i", path, "-frames:v", "1",
+                           "-vf", "scale=360:-2", "-q:v", "5", str(out)], timeout=40)
+            if res.returncode == 0 and out.exists() and out.stat().st_size > 0:
+                return out.read_bytes()
+    except Exception:
+        pass
+    finally:
+        out.unlink(missing_ok=True)
+    return None
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _clip_video_b64(path: str, mtime: float, size: int) -> str:
+    return base64.b64encode(Path(path).read_bytes()).decode("ascii")
+
+
+def _show_image_wide(img) -> None:
+    try:
+        st.image(img, width="stretch")
+    except TypeError:
+        st.image(img, use_container_width=True)
+
+
+def _code_wrapped(text: str) -> None:
+    try:
+        st.code(text, language=None, wrap_lines=True)
+    except TypeError:
+        st.code(text, language=None)
+
+
+def native_video_with_cc(path: str, cues: list | None = None) -> None:
+    """Streamlit's own player, with the captions added as a CC track the viewer can switch on/off."""
+    if cues:
+        try:
+            st.video(path, subtitles={"English": _vtt_from_cues(cues).encode("utf-8")})
+            return
+        except Exception:
+            pass
+    st.video(path)
+
+
+_PLAYER_TEMPLATE = r'''<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:transparent;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;color:#f3f5fb}
+button,select{font-family:inherit}
+#app{display:flex;gap:14px;height:100%;padding:2px}
+.player{flex:1 1 60%;min-width:0;display:flex;flex-direction:column;background:#05070d;border:1px solid #27324a;border-radius:16px;overflow:hidden}
+.player:fullscreen{border-radius:0;border:0}
+.stage{position:relative;flex:1 1 auto;min-height:0;background:#000;cursor:pointer;overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.cap{position:absolute;pointer-events:none;text-align:center;font-weight:800;line-height:1.25;color:#fff;white-space:pre-line;word-break:break-word;display:none}
+.cap.pop{color:var(--acc);text-shadow:-2px -2px 0 #000,2px -2px 0 #000,-2px 2px 0 #000,2px 2px 0 #000,0 3px 10px rgba(0,0,0,.7)}
+.cap.box span{background:rgba(0,0,0,.82);padding:.1em .45em;border-radius:.3em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.cap.plain{text-shadow:-2px -2px 0 #000,2px -2px 0 #000,-2px 2px 0 #000,2px 2px 0 #000,0 3px 10px rgba(0,0,0,.7)}
+.big{position:absolute;left:50%;top:50%;width:68px;height:68px;margin:-34px 0 0 -34px;border-radius:50%;background:rgba(10,14,28,.62);border:2px solid rgba(255,255,255,.7);color:#fff;font-size:28px;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.msg{position:absolute;left:12px;right:12px;top:12px;background:rgba(127,29,29,.92);border-radius:10px;padding:8px 10px;font-size:13px;display:none}
+.tag{position:absolute;left:10px;top:10px;background:rgba(16,185,129,.9);color:#032b1f;font-weight:700;font-size:11px;padding:3px 9px;border-radius:999px;pointer-events:none}
+.bar{padding:8px 10px 10px;background:#0b1020;border-top:1px solid #1e2742}
+.seek{width:100%;margin:0 0 6px;accent-color:#7c83ff;height:18px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px}
+.row .sp{flex:1}
+button,select{background:#161e35;color:#e8ecfb;border:1px solid #2c3858;border-radius:9px;padding:6px 10px;font-size:12.5px;font-weight:600;cursor:pointer;min-height:32px}
+button:hover,select:hover{border-color:#7c83ff}
+button.pri{background:linear-gradient(120deg,#6d6bff,#8b5cf6);border:0;color:#fff;min-width:44px}
+button.on{background:#22d3a6;color:#04231b;border-color:#22d3a6}
+.time{font-size:12.5px;color:#aab4d6;font-variant-numeric:tabular-nums;padding:0 4px}
+.lbl{font-size:11px;color:#8d9abb;letter-spacing:.04em;text-transform:uppercase;margin-right:2px}
+.tx{flex:1 1 40%;min-width:0;display:flex;flex-direction:column;background:#0d1322;border:1px solid #27324a;border-radius:16px;overflow:hidden}
+.txh{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #1e2742;font-size:13px}
+.txh b{font-size:14px}.txh .info{color:#8d9abb;font-size:11.5px;flex:1}
+.list{position:relative;flex:1 1 auto;overflow:auto;padding:6px}
+.cue{display:flex;gap:10px;padding:8px 9px;border-radius:10px;cursor:pointer;font-size:14px;line-height:1.35;border:1px solid transparent}
+.cue:hover{background:#141c33}
+.cue.act{background:rgba(124,131,255,.16);border-color:#5a60d6}
+.cue .ts{color:#7c83ff;font-weight:700;font-size:12px;min-width:38px;padding-top:2px;font-variant-numeric:tabular-nums}
+.empty{padding:16px;color:#9aa7bf;font-size:13.5px;line-height:1.5}
+@media (max-width:720px){#app{flex-direction:column}.player{flex:0 0 66%}.tx{flex:1 1 auto}}
+</style></head><body>
+<div id="app">
+ <div class="player" id="player">
+  <div class="stage" id="stage">
+   <video id="v" playsinline preload="auto" poster="__POSTER__"></video>
+   <div class="cap" id="cap"></div>
+   <div class="tag" id="tag" style="display:none">Captions already in the video</div>
+   <div class="big" id="big">▶</div>
+   <div class="msg" id="msg"></div>
+  </div>
+  <div class="bar">
+   <input class="seek" id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+   <div class="row">
+    <button id="back" title="Back 5 seconds (Left arrow)">⏪ 5s</button>
+    <button id="play" class="pri" title="Play / pause (Space)">▶</button>
+    <button id="fwd" title="Forward 5 seconds (Right arrow)">5s ⏩</button>
+    <span class="time" id="time">0:00 / 0:00</span>
+    <span class="sp"></span>
+    <select id="spd" title="Speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+    <button id="loop" title="Repeat (L)">🔁</button>
+    <button id="mute" title="Sound (M)">🔊</button>
+    <button id="fs" title="Full screen (F)">⛶</button>
+   </div>
+   <div class="row">
+    <span class="lbl">Captions</span>
+    <button id="cc" title="Show / hide captions (C)">CC</button>
+    <button id="smaller" title="Smaller text">A−</button>
+    <button id="bigger" title="Bigger text">A+</button>
+    <button id="sty" title="Caption style">Box</button>
+    <button id="pos" title="Caption position">Bottom</button>
+   </div>
+  </div>
+ </div>
+ <div class="tx">
+  <div class="txh"><b>💬 Captions</b><span class="info" id="info"></span><button id="copy">Copy</button></div>
+  <div class="list" id="list"></div>
+ </div>
+</div>
+<script type="text/plain" id="vdata">__VIDEO__</script>
+<script>
+(function(){
+var CUES = __CUES__;
+var BURNED = __BURNED__;
+var ACC = "__ACCENT__";
+var SRC_LABEL = "__SRC__";
+function $(id){return document.getElementById(id);}
+var v=$("v"),cap=$("cap"),stage=$("stage"),player=$("player"),list=$("list"),seek=$("seek");
+document.documentElement.style.setProperty("--acc",ACC);
+var ccOn = (!BURNED) && CUES.length>0, scale=1, styles=["box","pop","plain"], styleNames=["Box","Colour","Outline"], si=__STYLE_IDX__;
+var positions=["bottom","middle","top"], posNames=["Bottom","Middle","Top"], pi=0, lastI=-1, rowEls=[], dragging=false;
+function fmt(s){s=Math.max(0,s||0);var m=Math.floor(s/60),x=Math.floor(s%60);return m+":"+(x<10?"0":"")+x;}
+function showErr(t){var m=$("msg");m.textContent=t;m.style.display="block";}
+if(BURNED){$("tag").style.display="block";}
+
+/* ---- load the video (blob = smooth seeking) ---- */
+(function(){
+  var b64=$("vdata").textContent.trim();
+  function useUrl(u){v.src=u;}
+  if(!b64){showErr("No video data found.");return;}
+  fetch("data:video/mp4;base64,"+b64).then(function(r){return r.blob();}).then(function(b){useUrl(URL.createObjectURL(b));})
+  .catch(function(){try{var bin=atob(b64),n=bin.length,u8=new Uint8Array(n);for(var i=0;i<n;i++)u8[i]=bin.charCodeAt(i);useUrl(URL.createObjectURL(new Blob([u8],{type:"video/mp4"})));}catch(e){showErr("Could not load this clip in the player. Use the download button instead.");}});
+  $("vdata").textContent="";
+})();
+v.addEventListener("error",function(){showErr("Your browser could not play this file. Download it and open it in your gallery.");});
+
+/* ---- native caption track (used by iPhone full screen) ---- */
+var track=null;
+(function(){
+  try{
+    var lines=["WEBVTT",""];
+    function t(x){var h=Math.floor(x/3600),m=Math.floor(x%3600/60),s=(x%60).toFixed(3);return (h<10?"0":"")+h+":"+(m<10?"0":"")+m+":"+(s<10?"0":"")+s;}
+    CUES.forEach(function(c){lines.push(t(c[0])+" --> "+t(c[1]));lines.push(c[2]);lines.push("");});
+    var tr=document.createElement("track");tr.kind="captions";tr.srclang="en";tr.label="English";
+    tr.src=URL.createObjectURL(new Blob([lines.join("\n")],{type:"text/vtt"}));
+    v.appendChild(tr);track=tr.track;track.mode="hidden";
+  }catch(e){}
+})();
+v.addEventListener("webkitbeginfullscreen",function(){if(track&&ccOn)track.mode="showing";});
+v.addEventListener("webkitendfullscreen",function(){if(track)track.mode="hidden";});
+
+/* ---- caption layout: sits ON the picture, not on the black bars ---- */
+function layout(){
+  var sw=stage.clientWidth,sh=stage.clientHeight,vw=v.videoWidth||sw,vh=v.videoHeight||sh;
+  var k=Math.min(sw/vw,sh/vh),dw=vw*k,dh=vh*k,ox=(sw-dw)/2,oy=(sh-dh)/2;
+  cap.style.left=(ox+dw*0.05)+"px";cap.style.width=(dw*0.9)+"px";cap.style.right="auto";
+  cap.style.fontSize=Math.max(12,dh*0.042*scale)+"px";
+  cap.style.top="auto";cap.style.bottom="auto";cap.style.transform="none";
+  var p=positions[pi];
+  if(p==="bottom"){cap.style.bottom=(oy+dh*0.09)+"px";}
+  else if(p==="top"){cap.style.top=(oy+dh*0.10)+"px";}
+  else{cap.style.top=(oy+dh*0.5)+"px";cap.style.transform="translateY(-50%)";}
+}
+function paintCap(i){
+  if(!ccOn||i<0){cap.style.display="none";return;}
+  cap.className="cap "+styles[si];
+  var sp=document.createElement("span");sp.textContent=CUES[i][2];
+  cap.textContent="";cap.appendChild(sp);cap.style.display="block";
+}
+function findCue(t){
+  if(lastI>=0&&t>=CUES[lastI][0]&&t<CUES[lastI][1])return lastI;
+  for(var i=0;i<CUES.length;i++){if(t>=CUES[i][0]&&t<CUES[i][1])return i;}
+  return -1;
+}
+function setActiveRow(i){
+  rowEls.forEach(function(r,j){r.classList.toggle("act",j===i);});
+  if(i>=0&&rowEls[i]&&!list.matches(":hover")){
+    var r=rowEls[i];list.scrollTop=r.offsetTop-list.clientHeight/2+r.clientHeight/2;
+  }
+}
+function tick(){
+  var t=v.currentTime||0,i=findCue(t);
+  if(i!==lastI){lastI=i;paintCap(i);setActiveRow(i);}
+  if(!dragging&&v.duration){seek.value=Math.round(t/v.duration*1000);}
+  $("time").textContent=fmt(t)+" / "+fmt(v.duration||0);
+}
+function loop(){tick();if(!v.paused&&!v.ended)requestAnimationFrame(loop);}
+v.addEventListener("play",function(){$("play").textContent="⏸";$("big").style.display="none";loop();});
+v.addEventListener("pause",function(){$("play").textContent="▶";$("big").style.display="flex";tick();});
+v.addEventListener("ended",function(){$("play").textContent="▶";$("big").style.display="flex";});
+v.addEventListener("timeupdate",tick);
+v.addEventListener("seeked",function(){lastI=-2;tick();});
+v.addEventListener("loadedmetadata",function(){layout();tick();});
+window.addEventListener("resize",layout);
+document.addEventListener("fullscreenchange",function(){setTimeout(layout,60);});
+if(window.ResizeObserver){new ResizeObserver(layout).observe(stage);}
+
+/* ---- controls ---- */
+function toggle(){if(v.paused||v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}else{v.pause();}}
+function skip(d){v.currentTime=Math.max(0,Math.min((v.duration||0),(v.currentTime||0)+d));}
+function setCC(on){ccOn=on;$("cc").classList.toggle("on",ccOn);lastI=-2;tick();}
+function fullscreen(){
+  var el=player;
+  if(document.fullscreenElement||document.webkitFullscreenElement){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return;}
+  var rf=el.requestFullscreen||el.webkitRequestFullscreen;
+  if(rf){rf.call(el);}else if(v.webkitEnterFullscreen){v.webkitEnterFullscreen();}
+}
+stage.addEventListener("click",toggle);
+$("play").onclick=toggle;$("back").onclick=function(){skip(-5);};$("fwd").onclick=function(){skip(5);};
+$("cc").onclick=function(){setCC(!ccOn);};
+$("smaller").onclick=function(){scale=Math.max(0.6,scale-0.15);layout();};
+$("bigger").onclick=function(){scale=Math.min(2.2,scale+0.15);layout();};
+$("sty").onclick=function(){si=(si+1)%styles.length;$("sty").textContent=styleNames[si];lastI=-2;tick();};
+$("pos").onclick=function(){pi=(pi+1)%positions.length;$("pos").textContent=posNames[pi];layout();};
+$("spd").onchange=function(){v.playbackRate=parseFloat($("spd").value)||1;};
+$("loop").onclick=function(){v.loop=!v.loop;$("loop").classList.toggle("on",v.loop);};
+$("mute").onclick=function(){v.muted=!v.muted;$("mute").textContent=v.muted?"🔇":"🔊";};
+$("fs").onclick=fullscreen;
+seek.addEventListener("input",function(){dragging=true;if(v.duration){v.currentTime=seek.value/1000*v.duration;}});
+seek.addEventListener("change",function(){dragging=false;});
+document.addEventListener("keydown",function(e){
+  var k=e.key;
+  if(k===" "||k==="k"){e.preventDefault();toggle();}
+  else if(k==="ArrowLeft"){e.preventDefault();skip(e.shiftKey?-1:-5);}
+  else if(k==="ArrowRight"){e.preventDefault();skip(e.shiftKey?1:5);}
+  else if(k==="c"||k==="C"){setCC(!ccOn);}
+  else if(k==="f"||k==="F"){fullscreen();}
+  else if(k==="m"||k==="M"){$("mute").click();}
+  else if(k==="l"||k==="L"){$("loop").click();}
+});
+
+/* ---- transcript list (tap a line to jump there) ---- */
+if(!CUES.length){
+  var em=document.createElement("div");em.className="empty";
+  em.textContent="No caption lines found for this clip yet. Add speech captions or upload an SRT in Edit & Export, then come back here to watch them on the video.";
+  list.appendChild(em);$("cc").disabled=true;$("copy").disabled=true;
+}else{
+  CUES.forEach(function(c,i){
+    var r=document.createElement("div");r.className="cue";
+    var ts=document.createElement("span");ts.className="ts";ts.textContent=fmt(c[0]);
+    var tt=document.createElement("span");tt.textContent=c[2].replace(/\n/g," ");
+    r.appendChild(ts);r.appendChild(tt);
+    r.onclick=function(){v.currentTime=c[0]+0.02;var p=v.play();if(p&&p.catch)p.catch(function(){});};
+    list.appendChild(r);rowEls.push(r);
+  });
+  $("info").textContent=CUES.length+" line"+(CUES.length>1?"s":"")+(SRC_LABEL?" · from "+SRC_LABEL:"");
+}
+$("copy").onclick=function(){
+  var txt=CUES.map(function(c){return c[2].replace(/\n/g," ");}).join("\n");
+  function done(){$("copy").textContent="Copied ✓";setTimeout(function(){$("copy").textContent="Copy";},1500);}
+  function fallback(){var ta=document.createElement("textarea");ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done();}catch(e){}document.body.removeChild(ta);}
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done,fallback);}else{fallback();}
+};
+$("cc").classList.toggle("on",ccOn);$("sty").textContent=styleNames[si];
+if(v.loop)$("loop").classList.add("on");
+layout();
+})();
+</script></body></html>'''
+
+
+def _player_html(video_b64: str, poster_b64: str, cues: list, burned: bool, accent: str,
+                 style_idx: int, src_label: str) -> str:
+    cues_json = json.dumps([[round(float(a), 3), round(float(b), 3), str(t)] for a, b, t in cues], ensure_ascii=True)
+    cues_json = cues_json.replace("</", "<\\/")
+    poster = f"data:image/jpeg;base64,{poster_b64}" if poster_b64 else ""
+    return (
+        _PLAYER_TEMPLATE
+        .replace("__POSTER__", poster)
+        .replace("__CUES__", cues_json)
+        .replace("__BURNED__", "true" if burned else "false")
+        .replace("__ACCENT__", re.sub(r"[^#0-9A-Fa-f]", "", accent) or "#FFD700")
+        .replace("__STYLE_IDX__", str(int(style_idx)))
+        .replace("__SRC__", re.sub(r"[^A-Za-z0-9 '._-]", "", src_label))
+        .replace("__VIDEO__", video_b64)
+    )
+
+
+def render_caption_player(cl: dict, height: int = 680) -> tuple[list, str, bool]:
+    """Show one clip with its captions on the video. Returns (cues, cue_source, captions_are_burned_in)."""
+    path = cl.get("path") or ""
+    if not path or not Path(path).exists():
+        st.warning("This clip's video file is missing.")
+        return [], "", False
+    meta = cl.get("meta") or {}
+    burned = bool(meta.get("subtitles_burned_en"))
+    cues, src_label = clip_viewer_cues(cl)
+    p = Path(path)
+    size_mb = p.stat().st_size / 1048576.0
+    if size_mb <= VIEWER_EMBED_MAX_MB:
+        try:
+            b64 = _clip_video_b64(str(p), p.stat().st_mtime, p.stat().st_size)
+            poster = _clip_poster_bytes(str(p), p.stat().st_mtime)
+            accent = ACCENT_HEX.get(str(st.session_state.get("subtitle_accent_colour", "Creator Yellow")), "#FFD700")
+            style_idx = 0 if str(st.session_state.get("caption_look", CAPTION_LOOKS[0])).startswith("Black Box") else 1
+            components.html(
+                _player_html(b64, base64.b64encode(poster).decode("ascii") if poster else "",
+                             cues, burned, accent, style_idx, src_label),
+                height=int(height), scrolling=False,
+            )
+            return cues, src_label, burned
+        except Exception as exc:
+            st.caption(f"Custom player unavailable ({exc}); using the standard player.")
+    else:
+        st.caption(f"Large clip ({size_mb:.0f} MB): using the standard player. Press the **CC** button on it to show captions.")
+    native_video_with_cc(str(p), None if burned else cues)
+    return cues, src_label, burned
+
+
+def _cb_open_watch(clip_idx: int | None = None) -> None:
+    ss = st.session_state
+    ss["nav_page_radio"] = "Videos Extracted"
+    ss["ve_mode"] = WATCH_MODE
+    if clip_idx is not None:
+        ss["watch_clip_idx"] = int(clip_idx)
+
+
+def _cb_open_edit(clip_idx: int | None = None) -> None:
+    ss = st.session_state
+    ss["nav_page_radio"] = "Videos Extracted"
+    ss["ve_mode"] = EDIT_MODE
+    if clip_idx is not None:
+        ss["pro_clip_idx"] = int(clip_idx)
+        ss["ce_clip_idx"] = int(clip_idx)
+
+
+def _cb_pick_watch_clip(clip_idx: int) -> None:
+    st.session_state["watch_clip_idx"] = int(clip_idx)
+
+
+def _cb_goto_page(page_name: str) -> None:
+    st.session_state["nav_page_radio"] = page_name
+
+
+def render_watch_theatre() -> None:
+    """Watch mode: every extracted clip, played with its captions. No editing tools in the way."""
+    ss = st.session_state
+    all_clips = ss.get("clips") or []
+    valid = [i for i, c in enumerate(all_clips) if c.get("path") and Path(c["path"]).exists()]
+    if not valid:
+        st.info("No clips to watch yet. Extract clips with Auto-Clip or Manual Clip, or import clips you made before.")
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            st.button("🚀 Go to Auto-Clip", width="stretch", key="watch_empty_auto", on_click=_cb_goto_page, args=("Campaign & Auto-Clipper",))
+        with b2:
+            st.button("✂️ Go to Manual Clip", width="stretch", key="watch_empty_manual", on_click=_cb_goto_page, args=("Manual Clipper (Start → End)",))
+        with b3:
+            st.button("📥 Import my clips", width="stretch", key="watch_empty_import", on_click=_cb_open_edit)
+        return
+
+    if ss.get("watch_clip_idx") not in valid:
+        ss["watch_clip_idx"] = valid[0]
+    total_secs = 0.0
+    for i in valid:
+        c = all_clips[i]
+        total_secs += max(0.0, float(c.get("end", 0) or 0) - float(c.get("start", 0) or 0))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Clips ready", len(valid))
+    m2.metric("Total watch time", f"{int(total_secs // 60)}m {int(total_secs % 60)}s")
+    m3.metric("With captions burned in", sum(1 for i in valid if (all_clips[i].get("meta") or {}).get("subtitles_burned_en")))
+
+    st.radio(
+        "Choose a clip to watch", valid, horizontal=True, key="watch_clip_idx",
+        format_func=lambda i: f"Clip {i + 1}",
+        label_visibility="collapsed",
+    )
+    idx = int(ss["watch_clip_idx"])
+    cl = all_clips[idx]
+    meta = cl.get("meta") or {}
+    pos_in_valid = valid.index(idx)
+
+    nav_a, nav_b, nav_c = st.columns([1, 3.2, 1])
+    with nav_a:
+        st.button("◀ Previous", width="stretch", key="watch_prev", disabled=pos_in_valid == 0,
+                  on_click=_cb_pick_watch_clip, args=(valid[max(0, pos_in_valid - 1)],))
+    with nav_b:
+        st.markdown(f"**Clip {idx + 1}: {html.escape(str(cl.get('name', 'Clip')))}**")
+    with nav_c:
+        st.button("Next ▶", width="stretch", key="watch_next", disabled=pos_in_valid >= len(valid) - 1,
+                  on_click=_cb_pick_watch_clip, args=(valid[min(len(valid) - 1, pos_in_valid + 1)],))
+
+    cues, cue_src, burned = render_caption_player(cl)
+
+    # status line + actions
+    if burned:
+        st.success("✅ Captions are burned into this video, so they show on every platform.")
+    elif cues:
+        st.info(f"💬 You are seeing the captions as a live layer from {cue_src}. They are **not burned into the file yet**.")
+    else:
+        st.warning("No captions found for this clip yet. Burn in speech captions, or upload an SRT in Edit & Export.")
+
+    dur_clip = max(0.0, float(cl.get("end", 0) or 0) - float(cl.get("start", 0) or 0))
+    pills = [f"{dur_clip:.1f}s", str(cl.get("aspect", "")), str(cl.get("resolution", ""))]
+    if meta.get("hook"):
+        pills.append("Hook: " + str(meta.get("hook"))[:40])
+    if meta.get("logo_applied_post_render"):
+        pills.append("Logo stamped")
+    if meta.get("muted"):
+        pills.append("Muted")
+    if meta.get("pro_edits"):
+        pills.append("Edited: " + ", ".join(meta["pro_edits"])[:40])
+    st.markdown("".join(f'<span class="pill">{html.escape(p)}</span>' for p in pills if p), unsafe_allow_html=True)
+
+    a1, a2, a3, a4 = st.columns(4)
+    with a1:
+        with open(cl["path"], "rb") as fh:
+            st.download_button("⬇ Download MP4", fh, file_name=Path(cl["path"]).name, mime="video/mp4",
+                               key=f"watch_dl_mp4_{idx}", width="stretch")
+    with a2:
+        srt_bytes = None
+        if cl.get("srt_path") and Path(cl["srt_path"]).exists():
+            srt_bytes = Path(cl["srt_path"]).read_bytes()
+        elif cues:
+            srt_bytes = _srt_from_cues(cues).encode("utf-8")
+        st.download_button("📄 Captions (.SRT)", srt_bytes or b"", file_name=f"clip_{idx + 1}.srt",
+                           mime="application/x-subrip", key=f"watch_dl_srt_{idx}", width="stretch",
+                           disabled=not srt_bytes)
+    with a3:
+        if st.button("🔥 Burn captions in", width="stretch", key=f"watch_burn_{idx}", disabled=burned,
+                     help="Writes the captions permanently into the video file."):
+            ext = cl.get("external_srt_path")
+            supplied = parse_srt_file(ext) if ext and Path(ext).exists() else None
+            with st.spinner("Burning captions into the video..."):
+                rec, msg = burn_subtitles_into_clip(
+                    clip_rec=cl, transcript=ss.get("transcript"),
+                    caption_font_size=int(ss.get("onscreen_caption_size", 32)),
+                    subtitle_accent_colour=ss.get("subtitle_accent_colour", "Creator Yellow"),
+                    supplied_cues=supplied,
+                )
+            ss["clips"][idx] = rec
+            save_workspace_state(checkpoint_label="watch_burn")
+            st.success(msg)
+            st.rerun()
+    with a4:
+        st.button("✏️ Edit this clip", width="stretch", key=f"watch_edit_{idx}", on_click=_cb_open_edit, args=(idx,),
+                  help="Zoom, trim, speed, colour, hook, music and more.")
+
+    # copy for posting
+    with st.expander("📋 Post captions for this clip (YouTube · Instagram · Facebook · X)", expanded=False):
+        ty, ti, tf, tx = st.tabs(["YouTube", "Instagram", "Facebook", "X (Twitter)"])
+        for tab, key in ((ty, "youtube"), (ti, "instagram"), (tf, "facebook"), (tx, "x")):
+            with tab:
+                txt = str(cl.get(key) or (cl.get("caption") if key in ("instagram", "facebook") else "") or "").strip()
+                if txt:
+                    _code_wrapped(txt)
+                else:
+                    st.caption("Nothing written yet. Generate captions in **Edit & Export**.")
+
+    # every clip at a glance
+    if len(valid) > 1:
+        st.divider()
+        st.markdown("#### All your clips")
+        cols_n = 3
+        for row_start in range(0, len(valid), cols_n):
+            cols = st.columns(cols_n, gap="medium")
+            for col, i in zip(cols, valid[row_start:row_start + cols_n]):
+                c = all_clips[i]
+                with col:
+                    with st.container(border=True):
+                        pth = Path(c["path"])
+                        poster = _clip_poster_bytes(str(pth), pth.stat().st_mtime)
+                        if poster:
+                            _show_image_wide(poster)
+                        st.markdown(f"**Clip {i + 1}** · {max(0.0, float(c.get('end', 0) or 0) - float(c.get('start', 0) or 0)):.0f}s")
+                        first_line = ""
+                        try:
+                            if c.get("srt_path") and Path(c["srt_path"]).exists():
+                                first_line = parse_srt_file(c["srt_path"])[0][2]
+                        except Exception:
+                            first_line = ""
+                        st.caption(first_line[:90] or str(c.get("name", ""))[:90])
+                        st.button("▶ Watch", key=f"watch_card_{i}", width="stretch",
+                                  on_click=_cb_pick_watch_clip, args=(i,), disabled=(i == idx))
+
+
 # ----------------------------- HEADER & NAV -----------------------------
 st.markdown(f"""<div class="hero">
 <div class="kick">AI VIDEO CLIPPER · AUTO-CLIP · HOOK &amp; SUBTITLE EDITOR · PRO POLISH</div>
@@ -6677,6 +7576,8 @@ if page == "Campaign & Auto-Clipper":
                     st.rerun()
             except Exception as exc:
                 st.error(f"Video error: {exc}")
+
+        render_drive_import()
 
         if slots_now:
             st.markdown("#### Loaded Videos (Up to 3)")
@@ -7650,336 +8551,342 @@ elif page == "Saved Work":
 # ----------------------------- SECTION 4–6: EXTRACTED CLIPS ------------
 if page == "Videos Extracted":
     st.subheader("Videos Extracted")
-    st.caption("Upload SRT & logo side-by-side anytime (even after finishing a clip), stamp logo onto rendered clips, generate multi-platform captions, or burn subtitles.")
-    render_import_clips_panel()
-    render_srt_and_logo_beside(key_prefix="postclip_beside", title="Post-Clip SRT & Logo Upload (Side-by-Side)")
+    if st.session_state.get("ve_mode") not in (WATCH_MODE, EDIT_MODE):
+        st.session_state["ve_mode"] = WATCH_MODE
+    st.radio("View", [WATCH_MODE, EDIT_MODE], horizontal=True, key="ve_mode", label_visibility="collapsed")
+    if st.session_state["ve_mode"] == WATCH_MODE:
+        render_watch_theatre()
+    else:
+        st.caption("Upload SRT & logo side-by-side anytime (even after finishing a clip), stamp logo onto rendered clips, generate multi-platform captions, or burn subtitles.")
+        render_import_clips_panel()
+        render_srt_and_logo_beside(key_prefix="postclip_beside", title="Post-Clip SRT & Logo Upload (Side-by-Side)")
 
-    if st.session_state.clips:
-        st.divider()
-        st.text_area(
-            "Optional extra caption/CTA note for Section 4 captions",
-            key="caption_instructions",
-            height=70,
-        )
+        if st.session_state.clips:
+            st.divider()
+            st.text_area(
+                "Optional extra caption/CTA note for Section 4 captions",
+                key="caption_instructions",
+                height=70,
+            )
 
-        with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
-            render_presets_studio("ve")
-        render_caption_options_panel()
-        render_qa_panel()
+            with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
+                render_presets_studio("ve")
+            render_caption_options_panel()
+            render_qa_panel()
 
-        sec4_style_col, sec4_gen_col, sec4_logo_btn_col, sec4_zip_col, sec4_clr_col = st.columns([1.0, 1.25, 1.15, 1.05, 0.8])
-        with sec4_style_col:
-            batch_cap_style = st.selectbox("Caption kind", CAPTION_STYLES, key="sec4_batch_caption_style")
-        with sec4_gen_col:
-            if st.button(f"✨ Generate '{batch_cap_style}' Captions for All Clips", key="gen_all_short_captions_btn", width="stretch"):
-                with st.spinner(f"Generating {batch_cap_style} captions for all clips..."):
-                    for i, cl in enumerate(st.session_state.clips):
-                        c_meta = cl.get("meta") or {"title": cl["name"], "start": cl["start"], "end": cl["end"]}
-                        t_seg = c_meta.get("transcript_excerpt") or transcript_slice(st.session_state.transcript, cl["start"], cl["end"])
-                        pack = generate_multi_platform_copy(
-                            brief=str(st.session_state.brief or ""),
-                            analysis=st.session_state.brief_analysis,
-                            clip_info=c_meta,
-                            transcript_text=t_seg,
-                            custom_instructions=str(st.session_state.caption_instructions or ""),
-                            clip_index=i,
-                            caption_style=batch_cap_style,
-                        )
-                        st.session_state.clips[i].update(pack)
-                save_workspace_state(checkpoint_label="batch_captions")
-                st.success(f"Generated {batch_cap_style} captions for all clips.")
-        with sec4_logo_btn_col:
-            has_saved_logo = bool(st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists())
-            if st.button("🏷️ Stamp Logo on All Clips", disabled=not has_saved_logo, key="stamp_logo_all_btn", width="stretch"):
-                with st.spinner("Stamping uploaded logo onto extracted clips..."):
-                    for i, cl in enumerate(st.session_state.clips):
-                        st.session_state.clips[i], _ = stamp_logo_onto_existing_clip(
-                            cl,
-                            st.session_state["logo_path"],
-                            watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)"),
-                        )
-                save_workspace_state(checkpoint_label="logo_stamped_all")
-                st.success("Stamped logo onto extracted clips.")
-                st.rerun()
-        with sec4_zip_col:
-            short_zip_items = []
-            for i, cl in enumerate(st.session_state.clips):
-                if Path(cl["path"]).exists():
-                    short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.mp4", cl["path"]))
-                if cl.get("srt_path") and Path(cl["srt_path"]).exists():
-                    short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.srt", cl["srt_path"]))
-            if short_zip_items:
-                manifest_txt = build_clips_manifest_text(st.session_state.clips, st.session_state.get("project_name", "My campaign"))
-                st.download_button(
-                    "📦 Download All Clips + Copy (.ZIP)",
-                    build_zip_bytes(short_zip_items, manifest_text=manifest_txt),
-                    file_name=f"{safe_name(st.session_state.project_name)}_clips.zip",
-                    mime="application/zip",
-                    key="wf_dl_all_shorts_zip",
-                    width="stretch",
-                )
-        with sec4_clr_col:
-            if st.button("🗑️ Clear All Clips", key="clear_all_clips_btn", width="stretch"):
-                clear_rendered_clips_only()
-                st.rerun()
-
-        for idx, cl in enumerate(st.session_state.clips):
-            with st.container(border=True):
-                c_vid, c_cap = st.columns([1.2, 1.4], gap="large")
-                actual_sec = round(float(cl["end"]) - float(cl["start"]), 1)
-                c_meta = cl.get("meta") or {}
-                clip_mode = c_meta.get("mode") or "Clip"
-                moments_list = c_meta.get("moments") or []
-                src_vid_tag = f" · Source: `{c_meta['source_video_name']}`" if c_meta.get("source_video_name") else ""
-                with c_vid:
-                    head_c1, head_c2 = st.columns([3.2, 1.0])
-                    with head_c1:
-                        st.markdown(f"**Clip {idx + 1} [{clip_mode}]: {cl['name']}**")
-                    with head_c2:
-                        if st.button("✖ Delete", key=f"del_single_clip_{idx}", width="stretch"):
-                            st.session_state.clips.pop(idx)
-                            save_workspace_state(checkpoint_label="deleted_clip")
-                            st.rerun()
-
-                    mute_tag = " · Muted Audio" if c_meta.get("muted") else ""
-                    sub_tag = " · EN Subtitles Burned" if c_meta.get("subtitles_burned_en") else ""
-                    logo_tag = " · Logo Stamped" if c_meta.get("logo_applied_post_render") else ""
-                    if moments_list:
-                        m_txt = " + ".join(f"{float(m['start']):.0f}s–{float(m['end']):.0f}s" for m in moments_list)
-                        st.caption(f"Stitched: {m_txt} ({actual_sec:.1f}s total) · {cl['aspect']} · {cl['resolution']}{src_vid_tag}{mute_tag}{sub_tag}{logo_tag}")
-                    else:
-                        st.caption(f"{fmt_time(cl['start'])} → {fmt_time(cl['end'])} ({actual_sec:.1f}s) · {cl['aspect']} · {cl['resolution']}{src_vid_tag}{mute_tag}{sub_tag}{logo_tag}")
+            sec4_style_col, sec4_gen_col, sec4_logo_btn_col, sec4_zip_col, sec4_clr_col = st.columns([1.0, 1.25, 1.15, 1.05, 0.8])
+            with sec4_style_col:
+                batch_cap_style = st.selectbox("Caption kind", CAPTION_STYLES, key="sec4_batch_caption_style")
+            with sec4_gen_col:
+                if st.button(f"✨ Generate '{batch_cap_style}' Captions for All Clips", key="gen_all_short_captions_btn", width="stretch"):
+                    with st.spinner(f"Generating {batch_cap_style} captions for all clips..."):
+                        for i, cl in enumerate(st.session_state.clips):
+                            c_meta = cl.get("meta") or {"title": cl["name"], "start": cl["start"], "end": cl["end"]}
+                            t_seg = c_meta.get("transcript_excerpt") or transcript_slice(st.session_state.transcript, cl["start"], cl["end"])
+                            pack = generate_multi_platform_copy(
+                                brief=str(st.session_state.brief or ""),
+                                analysis=st.session_state.brief_analysis,
+                                clip_info=c_meta,
+                                transcript_text=t_seg,
+                                custom_instructions=str(st.session_state.caption_instructions or ""),
+                                clip_index=i,
+                                caption_style=batch_cap_style,
+                            )
+                            st.session_state.clips[i].update(pack)
+                    save_workspace_state(checkpoint_label="batch_captions")
+                    st.success(f"Generated {batch_cap_style} captions for all clips.")
+            with sec4_logo_btn_col:
+                has_saved_logo = bool(st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists())
+                if st.button("🏷️ Stamp Logo on All Clips", disabled=not has_saved_logo, key="stamp_logo_all_btn", width="stretch"):
+                    with st.spinner("Stamping uploaded logo onto extracted clips..."):
+                        for i, cl in enumerate(st.session_state.clips):
+                            st.session_state.clips[i], _ = stamp_logo_onto_existing_clip(
+                                cl,
+                                st.session_state["logo_path"],
+                                watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)"),
+                            )
+                    save_workspace_state(checkpoint_label="logo_stamped_all")
+                    st.success("Stamped logo onto extracted clips.")
+                    st.rerun()
+            with sec4_zip_col:
+                short_zip_items = []
+                for i, cl in enumerate(st.session_state.clips):
                     if Path(cl["path"]).exists():
-                        st.video(cl["path"])
-                        if st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists():
-                            if st.button(f"🏷️ Stamp Uploaded Logo on Clip {idx+1}", key=f"stamp_logo_one_{idx}", width="stretch"):
-                                with st.spinner(f"Applying logo to Clip {idx+1}..."):
-                                    st.session_state.clips[idx], msg_l = stamp_logo_onto_existing_clip(
-                                        cl,
-                                        st.session_state["logo_path"],
-                                        watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)"),
-                                    )
-                                save_workspace_state(checkpoint_label=f"logo_clip_{idx+1}")
-                                st.success(msg_l)
+                        short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.mp4", cl["path"]))
+                    if cl.get("srt_path") and Path(cl["srt_path"]).exists():
+                        short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.srt", cl["srt_path"]))
+                if short_zip_items:
+                    manifest_txt = build_clips_manifest_text(st.session_state.clips, st.session_state.get("project_name", "My campaign"))
+                    st.download_button(
+                        "📦 Download All Clips + Copy (.ZIP)",
+                        build_zip_bytes(short_zip_items, manifest_text=manifest_txt),
+                        file_name=f"{safe_name(st.session_state.project_name)}_clips.zip",
+                        mime="application/zip",
+                        key="wf_dl_all_shorts_zip",
+                        width="stretch",
+                    )
+            with sec4_clr_col:
+                if st.button("🗑️ Clear All Clips", key="clear_all_clips_btn", width="stretch"):
+                    clear_rendered_clips_only()
+                    st.rerun()
+
+            for idx, cl in enumerate(st.session_state.clips):
+                with st.container(border=True):
+                    c_vid, c_cap = st.columns([1.2, 1.4], gap="large")
+                    actual_sec = round(float(cl["end"]) - float(cl["start"]), 1)
+                    c_meta = cl.get("meta") or {}
+                    clip_mode = c_meta.get("mode") or "Clip"
+                    moments_list = c_meta.get("moments") or []
+                    src_vid_tag = f" · Source: `{c_meta['source_video_name']}`" if c_meta.get("source_video_name") else ""
+                    with c_vid:
+                        head_c1, head_c2 = st.columns([3.2, 1.0])
+                        with head_c1:
+                            st.markdown(f"**Clip {idx + 1} [{clip_mode}]: {cl['name']}**")
+                        with head_c2:
+                            if st.button("✖ Delete", key=f"del_single_clip_{idx}", width="stretch"):
+                                st.session_state.clips.pop(idx)
+                                save_workspace_state(checkpoint_label="deleted_clip")
                                 st.rerun()
 
-                        with st.expander(f"Add a separate SRT for Clip {idx+1}"):
-                            st.caption("Upload an SRT timed from 00:00 for this extracted clip.")
-                            clip_srt_up = st.file_uploader("Clip-specific SRT", type=["srt"], key=f"clip_srt_upload_{idx}")
-                            if clip_srt_up and st.button("Use SRT for This Clip", key=f"apply_clip_srt_{idx}"):
-                                try:
-                                    clip_srt_path = save_upload(clip_srt_up, suffix=".srt")
-                                    clip_srt_cues = parse_srt_file(clip_srt_path)
-                                    clip_dur = float(probe_video(cl["path"]).get("duration") or (float(cl["end"]) - float(cl["start"])))
-                                    clip_srt_cues = [(a, b, t) for a, b, t in clip_srt_cues if a < clip_dur and b > 0]
-                                    if not clip_srt_cues:
-                                        raise ValueError("SRT timestamps do not overlap this clip.")
-                                    st.session_state.clips[idx]["external_srt_path"] = str(clip_srt_path)
-                                    st.session_state.clips[idx]["external_srt_name"] = clip_srt_up.name
-                                    save_workspace_state(checkpoint_label="clip_srt")
-                                    st.success(f"Loaded {len(clip_srt_cues)} cues for this clip.")
-                                except Exception as exc:
-                                    st.error(f"Could not load clip SRT: {exc}")
-                        dl_c1, dl_c2 = st.columns(2)
-                        with dl_c1:
-                            with open(cl["path"], "rb") as fh:
-                                st.download_button(
-                                    f"⬇ Download Clip {idx+1} (.MP4)",
-                                    fh,
-                                    file_name=Path(cl["path"]).name,
-                                    mime="video/mp4",
-                                    key=f"wf_dl_clip_{idx}",
-                                    width="stretch",
-                                )
-                        with dl_c2:
-                            if cl.get("srt_path") and Path(cl["srt_path"]).exists():
-                                with open(cl["srt_path"], "rb") as sf:
+                        mute_tag = " · Muted Audio" if c_meta.get("muted") else ""
+                        sub_tag = " · EN Subtitles Burned" if c_meta.get("subtitles_burned_en") else ""
+                        logo_tag = " · Logo Stamped" if c_meta.get("logo_applied_post_render") else ""
+                        if moments_list:
+                            m_txt = " + ".join(f"{float(m['start']):.0f}s–{float(m['end']):.0f}s" for m in moments_list)
+                            st.caption(f"Stitched: {m_txt} ({actual_sec:.1f}s total) · {cl['aspect']} · {cl['resolution']}{src_vid_tag}{mute_tag}{sub_tag}{logo_tag}")
+                        else:
+                            st.caption(f"{fmt_time(cl['start'])} → {fmt_time(cl['end'])} ({actual_sec:.1f}s) · {cl['aspect']} · {cl['resolution']}{src_vid_tag}{mute_tag}{sub_tag}{logo_tag}")
+                        if Path(cl["path"]).exists():
+                            st.video(cl["path"])
+                            if st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists():
+                                if st.button(f"🏷️ Stamp Uploaded Logo on Clip {idx+1}", key=f"stamp_logo_one_{idx}", width="stretch"):
+                                    with st.spinner(f"Applying logo to Clip {idx+1}..."):
+                                        st.session_state.clips[idx], msg_l = stamp_logo_onto_existing_clip(
+                                            cl,
+                                            st.session_state["logo_path"],
+                                            watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)"),
+                                        )
+                                    save_workspace_state(checkpoint_label=f"logo_clip_{idx+1}")
+                                    st.success(msg_l)
+                                    st.rerun()
+
+                            with st.expander(f"Add a separate SRT for Clip {idx+1}"):
+                                st.caption("Upload an SRT timed from 00:00 for this extracted clip.")
+                                clip_srt_up = st.file_uploader("Clip-specific SRT", type=["srt"], key=f"clip_srt_upload_{idx}")
+                                if clip_srt_up and st.button("Use SRT for This Clip", key=f"apply_clip_srt_{idx}"):
+                                    try:
+                                        clip_srt_path = save_upload(clip_srt_up, suffix=".srt")
+                                        clip_srt_cues = parse_srt_file(clip_srt_path)
+                                        clip_dur = float(probe_video(cl["path"]).get("duration") or (float(cl["end"]) - float(cl["start"])))
+                                        clip_srt_cues = [(a, b, t) for a, b, t in clip_srt_cues if a < clip_dur and b > 0]
+                                        if not clip_srt_cues:
+                                            raise ValueError("SRT timestamps do not overlap this clip.")
+                                        st.session_state.clips[idx]["external_srt_path"] = str(clip_srt_path)
+                                        st.session_state.clips[idx]["external_srt_name"] = clip_srt_up.name
+                                        save_workspace_state(checkpoint_label="clip_srt")
+                                        st.success(f"Loaded {len(clip_srt_cues)} cues for this clip.")
+                                    except Exception as exc:
+                                        st.error(f"Could not load clip SRT: {exc}")
+                            dl_c1, dl_c2 = st.columns(2)
+                            with dl_c1:
+                                with open(cl["path"], "rb") as fh:
                                     st.download_button(
-                                        f"📄 Subtitles {idx+1} (.SRT)",
-                                        sf,
-                                        file_name=Path(cl["srt_path"]).name,
-                                        mime="application/x-subrip",
-                                        key=f"wf_dl_srt_{idx}",
+                                        f"⬇ Download Clip {idx+1} (.MP4)",
+                                        fh,
+                                        file_name=Path(cl["path"]).name,
+                                        mime="video/mp4",
+                                        key=f"wf_dl_clip_{idx}",
                                         width="stretch",
                                     )
-                with c_cap:
-                    st.markdown(f"**Clip {idx+1} Captions** · Current kind: `{cl.get('caption_style', 'Hook / Viral')}`")
-                    k_col, b_col = st.columns([1.2, 1.3])
-                    with k_col:
-                        cur_style_idx = CAPTION_STYLES.index(cl["caption_style"]) if cl.get("caption_style") in CAPTION_STYLES else 0
-                        chosen_style = st.selectbox(
-                            f"Caption kind (Clip {idx+1})",
-                            CAPTION_STYLES,
-                            index=cur_style_idx,
-                            key=f"clip_cap_kind_{idx}",
-                        )
-                    with b_col:
-                        st.write("")
-                        if st.button(
-                            f"✨ Generate {chosen_style}",
-                            type="primary",
-                            width="stretch",
-                            key=f"get_cap_short_{idx}",
-                        ):
-                            t_seg = c_meta.get("transcript_excerpt") or transcript_slice(st.session_state.transcript, cl["start"], cl["end"])
-                            with st.spinner(f"Writing {chosen_style} copy for Clip {idx+1}..."):
-                                pack = generate_multi_platform_copy(
-                                    brief=str(st.session_state.brief or ""),
-                                    analysis=st.session_state.brief_analysis,
-                                    clip_info=c_meta,
-                                    transcript_text=t_seg,
-                                    custom_instructions=str(st.session_state.caption_instructions or ""),
-                                    clip_index=idx,
-                                    caption_style=chosen_style,
-                                )
-                                st.session_state.clips[idx].update(pack)
-                                save_workspace_state(checkpoint_label=f"clip_{idx+1}_caption")
+                            with dl_c2:
+                                if cl.get("srt_path") and Path(cl["srt_path"]).exists():
+                                    with open(cl["srt_path"], "rb") as sf:
+                                        st.download_button(
+                                            f"📄 Subtitles {idx+1} (.SRT)",
+                                            sf,
+                                            file_name=Path(cl["srt_path"]).name,
+                                            mime="application/x-subrip",
+                                            key=f"wf_dl_srt_{idx}",
+                                            width="stretch",
+                                        )
+                    with c_cap:
+                        st.markdown(f"**Clip {idx+1} Captions** · Current kind: `{cl.get('caption_style', 'Hook / Viral')}`")
+                        k_col, b_col = st.columns([1.2, 1.3])
+                        with k_col:
+                            cur_style_idx = CAPTION_STYLES.index(cl["caption_style"]) if cl.get("caption_style") in CAPTION_STYLES else 0
+                            chosen_style = st.selectbox(
+                                f"Caption kind (Clip {idx+1})",
+                                CAPTION_STYLES,
+                                index=cur_style_idx,
+                                key=f"clip_cap_kind_{idx}",
+                            )
+                        with b_col:
+                            st.write("")
+                            if st.button(
+                                f"✨ Generate {chosen_style}",
+                                type="primary",
+                                width="stretch",
+                                key=f"get_cap_short_{idx}",
+                            ):
+                                t_seg = c_meta.get("transcript_excerpt") or transcript_slice(st.session_state.transcript, cl["start"], cl["end"])
+                                with st.spinner(f"Writing {chosen_style} copy for Clip {idx+1}..."):
+                                    pack = generate_multi_platform_copy(
+                                        brief=str(st.session_state.brief or ""),
+                                        analysis=st.session_state.brief_analysis,
+                                        clip_info=c_meta,
+                                        transcript_text=t_seg,
+                                        custom_instructions=str(st.session_state.caption_instructions or ""),
+                                        clip_index=idx,
+                                        caption_style=chosen_style,
+                                    )
+                                    st.session_state.clips[idx].update(pack)
+                                    save_workspace_state(checkpoint_label=f"clip_{idx+1}_caption")
 
-                    t_yt, t_ig, t_fb, t_x = st.tabs(["YouTube", "Instagram", "Facebook", "X (Twitter)"])
-                    with t_yt:
-                        yt_val = st.text_area(
-                            f"YouTube Title & Description (Clip {idx+1})",
-                            value=cl.get("youtube") or cl.get("description", ""),
-                            height=135,
-                            key=f"yt_area_{idx}",
-                        )
-                        st.session_state.clips[idx]["youtube"] = yt_val
-                        st.session_state.clips[idx]["description"] = yt_val
-                    with t_ig:
-                        ig_val = st.text_area(
-                            f"Instagram Caption (Clip {idx+1})",
-                            value=cl.get("instagram") or cl.get("caption", ""),
-                            height=135,
-                            key=f"ig_area_{idx}",
-                        )
-                        st.session_state.clips[idx]["instagram"] = ig_val
-                        st.session_state.clips[idx]["caption"] = ig_val
-                    with t_fb:
-                        fb_val = st.text_area(
-                            f"Facebook Caption (Clip {idx+1})",
-                            value=cl.get("facebook") or cl.get("caption", ""),
-                            height=135,
-                            key=f"fb_area_{idx}",
-                        )
-                        st.session_state.clips[idx]["facebook"] = fb_val
-                    with t_x:
-                        x_val = st.text_area(
-                            f"X (Twitter) Caption (Clip {idx+1})",
-                            value=cl.get("x", ""),
-                            height=135,
-                            key=f"x_area_{idx}",
-                        )
-                        st.session_state.clips[idx]["x"] = x_val
+                        t_yt, t_ig, t_fb, t_x = st.tabs(["YouTube", "Instagram", "Facebook", "X (Twitter)"])
+                        with t_yt:
+                            yt_val = st.text_area(
+                                f"YouTube Title & Description (Clip {idx+1})",
+                                value=cl.get("youtube") or cl.get("description", ""),
+                                height=135,
+                                key=f"yt_area_{idx}",
+                            )
+                            st.session_state.clips[idx]["youtube"] = yt_val
+                            st.session_state.clips[idx]["description"] = yt_val
+                        with t_ig:
+                            ig_val = st.text_area(
+                                f"Instagram Caption (Clip {idx+1})",
+                                value=cl.get("instagram") or cl.get("caption", ""),
+                                height=135,
+                                key=f"ig_area_{idx}",
+                            )
+                            st.session_state.clips[idx]["instagram"] = ig_val
+                            st.session_state.clips[idx]["caption"] = ig_val
+                        with t_fb:
+                            fb_val = st.text_area(
+                                f"Facebook Caption (Clip {idx+1})",
+                                value=cl.get("facebook") or cl.get("caption", ""),
+                                height=135,
+                                key=f"fb_area_{idx}",
+                            )
+                            st.session_state.clips[idx]["facebook"] = fb_val
+                        with t_x:
+                            x_val = st.text_area(
+                                f"X (Twitter) Caption (Clip {idx+1})",
+                                value=cl.get("x", ""),
+                                height=135,
+                                key=f"x_area_{idx}",
+                            )
+                            st.session_state.clips[idx]["x"] = x_val
 
-                    render_fast_voice_reader(
-                        f"YouTube: {cl.get('youtube', '')}\nInstagram: {cl.get('instagram', '')}\nFacebook: {cl.get('facebook', '')}".strip(),
-                        label=f"🔊 Fast Read Clip {idx+1} Copy",
-                        uid=f"short_{idx}",
-                    )
-    else:
-        st.info("No clips have been extracted in this session yet. Go to Campaign & Auto-Clipper or Manual Clipper to create your first clip.")
-
-    # Section 5: Subtitles
-    st.divider()
-    st.subheader("Section 5 · Creator-Style English Captions & Burn-In")
-    st.caption("Tip: full control of caption colours, bold, position and the hook banner lives in **Look Studio** (Brand Kit & Settings, or Section 3).")
-    s5_c1, s5_c2, s5_c3, s5_c4 = st.columns([1.25, 1.0, 1.2, 1.15])
-    with s5_c1:
-        st.checkbox("Auto-include English subtitles on future renders", key="burn_subtitles_chk_v2")
-    with s5_c2:
-        st.selectbox("Subtitle Language", ["English (Default)"], key="subtitle_language")
-    with s5_c3:
-        s5_font_sz = st.slider(
-            "Caption size",
-            20, 48, max(20, min(48, int(st.session_state.get("onscreen_caption_size", 32)))),
-            key="onscreen_caption_size",
-        )
-    with s5_c4:
-        st.selectbox(
-            "Highlight colour preset", list(SUBTITLE_ACCENT_PALETTE.keys()),
-            key="subtitle_accent_colour", on_change=_sync_accent_from_preset,
-        )
-        st.selectbox("Caption look", CAPTION_LOOKS, key="caption_look")
-
-    if st.session_state.clips:
-        s5_target_options = ["All Extracted Clips"] + [f"Clip {i+1}: {c['name']}" for i, c in enumerate(st.session_state.clips)]
-        s5_act1, s5_act2 = st.columns([1.4, 1.2])
-        with s5_act1:
-            s5_target = st.selectbox("Target clip(s) for burn-in", s5_target_options, key="s5_burn_target_sel")
-        with s5_act2:
-            st.write("")
-            burn_now_clicked = st.button("🔥 Burn In Uploaded / Generated Subtitles", type="primary", width="stretch", key="s5_burn_now_btn")
-
-        if burn_now_clicked:
-            indices = list(range(len(st.session_state.clips))) if s5_target == "All Extracted Clips" else [int(s5_target.split(":")[0].replace("Clip", "").strip()) - 1]
-            status_msgs: list[str] = []
-            with st.spinner("Burning English subtitles into selected clip(s)..."):
-                for i_clip in indices:
-                    if 0 <= i_clip < len(st.session_state.clips):
-                        selected_clip = st.session_state.clips[i_clip]
-                        external_srt = selected_clip.get("external_srt_path")
-                        supplied = parse_srt_file(external_srt) if external_srt and Path(external_srt).exists() else None
-                        updated_rec, msg = burn_subtitles_into_clip(
-                            clip_rec=selected_clip,
-                            transcript=st.session_state.transcript,
-                            caption_font_size=int(s5_font_sz),
-                            subtitle_accent_colour=st.session_state.get("subtitle_accent_colour", "Creator Yellow"),
-                            supplied_cues=supplied,
+                        render_fast_voice_reader(
+                            f"YouTube: {cl.get('youtube', '')}\nInstagram: {cl.get('instagram', '')}\nFacebook: {cl.get('facebook', '')}".strip(),
+                            label=f"🔊 Fast Read Clip {idx+1} Copy",
+                            uid=f"short_{idx}",
                         )
-                        st.session_state.clips[i_clip] = updated_rec
-                        status_msgs.append(f"Clip {i_clip+1}: {msg}")
-            save_workspace_state(checkpoint_label="subtitles_burned")
-            st.success(" · ".join(status_msgs))
-    else:
-        st.caption("Generate or manually render a clip first, then burn English subtitles into your clip(s) here.")
-
-    # Stage 6: Audio & Voiceover
-    st.divider()
-    st.subheader("Stage 6 · Mute Video Override & Voiceover Inside")
-    s6_c1, s6_c2 = st.columns([1.0, 1.4])
-    with s6_c1:
-        st.checkbox("Mute original video audio", key="mute_original_audio")
-        vo_mode_s6 = st.radio(
-            "Voiceover source inside video",
-            ["Uploaded Voice Track", "Readout Script / Hook Voiceover"],
-            key="voiceover_source_mode",
-        )
-    with s6_c2:
-        if vo_mode_s6 == "Uploaded Voice Track":
-            vo_up_s6 = st.file_uploader(
-                "Upload voiceover audio (MP3, WAV, M4A, AAC, OGG)",
-                type=["mp3", "wav", "m4a", "aac", "ogg"],
-                key="s6_voiceover_up",
-            )
-            if vo_up_s6:
-                saved_vo = save_upload(vo_up_s6)
-                st.session_state["voiceover_audio_path"] = str(saved_vo)
-                st.session_state["voiceover_audio_name"] = vo_up_s6.name
-                save_workspace_state(checkpoint_label="vo_uploaded")
-            if st.session_state.get("voiceover_audio_path") and Path(st.session_state["voiceover_audio_path"]).exists():
-                st.caption(f"Active voiceover file: **{st.session_state.get('voiceover_audio_name') or Path(st.session_state['voiceover_audio_path']).name}**")
-                st.audio(st.session_state["voiceover_audio_path"])
         else:
-            vo_script_s6 = st.text_area(
-                "Voiceover script to read inside the video",
-                key="voiceover_script_text",
-                height=80,
-                placeholder="Type what you want read over the muted/clipped video...",
+            st.info("No clips have been extracted in this session yet. Go to Campaign & Auto-Clipper or Manual Clipper to create your first clip.")
+
+        # Section 5: Subtitles
+        st.divider()
+        st.subheader("Section 5 · Creator-Style English Captions & Burn-In")
+        st.caption("Tip: full control of caption colours, bold, position and the hook banner lives in **Look Studio** (Brand Kit & Settings, or Section 3).")
+        s5_c1, s5_c2, s5_c3, s5_c4 = st.columns([1.25, 1.0, 1.2, 1.15])
+        with s5_c1:
+            st.checkbox("Auto-include English subtitles on future renders", key="burn_subtitles_chk_v2")
+        with s5_c2:
+            st.selectbox("Subtitle Language", ["English (Default)"], key="subtitle_language")
+        with s5_c3:
+            s5_font_sz = st.slider(
+                "Caption size",
+                20, 48, max(20, min(48, int(st.session_state.get("onscreen_caption_size", 32)))),
+                key="onscreen_caption_size",
             )
-            render_fast_voice_reader(
-                vo_script_s6 or (st.session_state.brief[:500]),
-                label="🔊 Preview Voiceover Readout",
-                uid="stage6_s6_vo",
+        with s5_c4:
+            st.selectbox(
+                "Highlight colour preset", list(SUBTITLE_ACCENT_PALETTE.keys()),
+                key="subtitle_accent_colour", on_change=_sync_accent_from_preset,
             )
+            st.selectbox("Caption look", CAPTION_LOOKS, key="caption_look")
 
-    st.divider()
-    render_caption_editor()
+        if st.session_state.clips:
+            s5_target_options = ["All Extracted Clips"] + [f"Clip {i+1}: {c['name']}" for i, c in enumerate(st.session_state.clips)]
+            s5_act1, s5_act2 = st.columns([1.4, 1.2])
+            with s5_act1:
+                s5_target = st.selectbox("Target clip(s) for burn-in", s5_target_options, key="s5_burn_target_sel")
+            with s5_act2:
+                st.write("")
+                burn_now_clicked = st.button("🔥 Burn In Uploaded / Generated Subtitles", type="primary", width="stretch", key="s5_burn_now_btn")
 
-    st.divider()
-    render_pro_editor()
+            if burn_now_clicked:
+                indices = list(range(len(st.session_state.clips))) if s5_target == "All Extracted Clips" else [int(s5_target.split(":")[0].replace("Clip", "").strip()) - 1]
+                status_msgs: list[str] = []
+                with st.spinner("Burning English subtitles into selected clip(s)..."):
+                    for i_clip in indices:
+                        if 0 <= i_clip < len(st.session_state.clips):
+                            selected_clip = st.session_state.clips[i_clip]
+                            external_srt = selected_clip.get("external_srt_path")
+                            supplied = parse_srt_file(external_srt) if external_srt and Path(external_srt).exists() else None
+                            updated_rec, msg = burn_subtitles_into_clip(
+                                clip_rec=selected_clip,
+                                transcript=st.session_state.transcript,
+                                caption_font_size=int(s5_font_sz),
+                                subtitle_accent_colour=st.session_state.get("subtitle_accent_colour", "Creator Yellow"),
+                                supplied_cues=supplied,
+                            )
+                            st.session_state.clips[i_clip] = updated_rec
+                            status_msgs.append(f"Clip {i_clip+1}: {msg}")
+                save_workspace_state(checkpoint_label="subtitles_burned")
+                st.success(" · ".join(status_msgs))
+        else:
+            st.caption("Generate or manually render a clip first, then burn English subtitles into your clip(s) here.")
 
-    st.divider()
-    render_stage7_music()
+        # Stage 6: Audio & Voiceover
+        st.divider()
+        st.subheader("Stage 6 · Mute Video Override & Voiceover Inside")
+        s6_c1, s6_c2 = st.columns([1.0, 1.4])
+        with s6_c1:
+            st.checkbox("Mute original video audio", key="mute_original_audio")
+            vo_mode_s6 = st.radio(
+                "Voiceover source inside video",
+                ["Uploaded Voice Track", "Readout Script / Hook Voiceover"],
+                key="voiceover_source_mode",
+            )
+        with s6_c2:
+            if vo_mode_s6 == "Uploaded Voice Track":
+                vo_up_s6 = st.file_uploader(
+                    "Upload voiceover audio (MP3, WAV, M4A, AAC, OGG)",
+                    type=["mp3", "wav", "m4a", "aac", "ogg"],
+                    key="s6_voiceover_up",
+                )
+                if vo_up_s6:
+                    saved_vo = save_upload(vo_up_s6)
+                    st.session_state["voiceover_audio_path"] = str(saved_vo)
+                    st.session_state["voiceover_audio_name"] = vo_up_s6.name
+                    save_workspace_state(checkpoint_label="vo_uploaded")
+                if st.session_state.get("voiceover_audio_path") and Path(st.session_state["voiceover_audio_path"]).exists():
+                    st.caption(f"Active voiceover file: **{st.session_state.get('voiceover_audio_name') or Path(st.session_state['voiceover_audio_path']).name}**")
+                    st.audio(st.session_state["voiceover_audio_path"])
+            else:
+                vo_script_s6 = st.text_area(
+                    "Voiceover script to read inside the video",
+                    key="voiceover_script_text",
+                    height=80,
+                    placeholder="Type what you want read over the muted/clipped video...",
+                )
+                render_fast_voice_reader(
+                    vo_script_s6 or (st.session_state.brief[:500]),
+                    label="🔊 Preview Voiceover Readout",
+                    uid="stage6_s6_vo",
+                )
+
+        st.divider()
+        render_caption_editor()
+
+        st.divider()
+        render_pro_editor()
+
+        st.divider()
+        render_stage7_music()
 
 
 render_footer()
