@@ -6524,7 +6524,6 @@ DRIVE_TARGET_MB = 800        # every result is kept under this size
 DRIVE_MIN_PARTS = 5
 DRIVE_MODE_COMPRESS = "🗜️ Compress it to under 800 MB"
 DRIVE_MODE_SPLIT = "✂️ Cut it into 5 parts (each under 800 MB)"
-DRIVE_DOWNLOAD_URL = "https://drive.usercontent.google.com/download"
 
 
 def drive_file_id(link: str) -> tuple[str | None, str]:
@@ -6560,36 +6559,82 @@ def _drive_filename(headers, fallback: str) -> str:
     return name or fallback
 
 
+DRIVE_DOWNLOAD_URLS = ["https://drive.usercontent.google.com/download", "https://drive.google.com/uc"]
+_DRIVE_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+
+
+def _drive_next_request(page: str, base_url: str):
+    """Google shows a 'can't scan for viruses' page for big files. Find the real download request inside it."""
+    from urllib.parse import urljoin
+    form = re.search(r'<form[^>]+action="([^"]+)"', page)
+    if form:
+        params: dict = {}
+        for tag in re.findall(r"<input[^>]*>", page):
+            if re.search(r'type=["\']hidden["\']', tag):
+                n = re.search(r'name=["\']([^"\']+)["\']', tag)
+                v = re.search(r'value=["\']([^"\']*)["\']', tag)
+                if n:
+                    params[n.group(1)] = html.unescape(v.group(1)) if v else ""
+        return urljoin(base_url, html.unescape(form.group(1))), params
+    link = re.search(r'href="(/uc\?[^"]*export=download[^"]*confirm=[^"]+)"', page)
+    if link:
+        return urljoin(base_url, html.unescape(link.group(1))), {}
+    return None
+
+
 def drive_download(file_id: str, dest_dir: Path, progress_cb=None) -> tuple[Path, str]:
     """Download a public Google Drive file to dest_dir. Returns (saved_path, original_file_name)."""
     import requests
     sess = requests.Session()
-    url = DRIVE_DOWNLOAD_URL
-    params: dict = {"id": file_id, "export": "download", "confirm": "t"}
+    sess.headers.update(_DRIVE_HEADERS)
     resp = None
-    for _ in range(3):
-        resp = sess.get(url, params=params, stream=True, timeout=(20, 120), allow_redirects=True)
-        if resp.status_code in (401, 403, 404):
-            resp.close()
-            raise RuntimeError("Google Drive refused the link. Open the video in Drive, tap Share, set General access to "
-                               "'Anyone with the link' (Viewer), then paste the link again.")
-        resp.raise_for_status()
-        if "text/html" not in (resp.headers.get("content-type") or "").lower():
+    problems: set[str] = set()
+    for base in DRIVE_DOWNLOAD_URLS:
+        url, params = base, {"id": file_id, "export": "download", "confirm": "t"}
+        for _hop in range(4):
+            try:
+                r = sess.get(url, params=params, stream=True, timeout=(20, 120), allow_redirects=True)
+            except requests.RequestException:
+                problems.add("network")
+                break
+            if r.status_code in (401, 403, 404):
+                r.close()
+                problems.add("denied")
+                break
+            if r.status_code >= 400:
+                r.close()
+                problems.add("other")
+                break
+            if "text/html" not in (r.headers.get("content-type") or "").lower():
+                resp = r
+                break
+            page = r.content[:800000].decode("utf-8", "ignore")
+            final_url = r.url
+            r.close()
+            nxt = _drive_next_request(page, final_url)
+            if nxt:
+                url, params = nxt
+                continue
+            low = page.lower()
+            if "too many users have viewed or downloaded" in low:
+                problems.add("quota")
+            elif "accounts.google.com" in final_url or "sign in" in low[:6000]:
+                problems.add("denied")
+            else:
+                problems.add("other")
             break
-        page = resp.content[:600000].decode("utf-8", "ignore")
-        resp.close()
-        low = page.lower()
-        if "quota exceeded" in low or "too many users" in low:
-            raise RuntimeError("Google Drive says this file reached its download limit for today. Try again later, "
-                               "or make a copy in your own Drive and share that copy.")
-        form = re.search(r'<form[^>]+action="([^"]+)"', page)
-        if not form:
-            raise RuntimeError("Google Drive did not hand over the video. Make sure the link is shared with "
-                               "'Anyone with the link' and that it points to a video file.")
-        url = html.unescape(form.group(1))
-        params = {k: html.unescape(v) for k, v in re.findall(r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"', page)}
-    else:
-        raise RuntimeError("Could not get past Google's confirmation page. Try again in a minute.")
+        if resp is not None:
+            break
+    if resp is None:
+        if "denied" in problems:
+            raise RuntimeError("Google Drive will not give this file to the app. Open the video in Drive, tap Share, set General access to "
+                               "'Anyone with the link' (Viewer), and paste that link again.")
+        if "quota" in problems:
+            raise RuntimeError("Google Drive is limiting downloads of this file right now (it says too many people downloaded it). "
+                               "Wait a while, or make a copy in your own Drive and share the copy.")
+        if "network" in problems:
+            raise RuntimeError("Could not reach Google Drive. Check the connection and try again.")
+        raise RuntimeError("Google Drive did not hand over a video for this link. Check that it points to a video file shared with 'Anyone with the link'.")
 
     total = int(resp.headers.get("content-length") or 0)
     fname = _drive_filename(resp.headers, f"drive_{file_id[:8]}.mp4")
