@@ -3072,7 +3072,7 @@ def resolve_target_dimensions(aspect: str, resolution: str, src_w: int, src_h: i
     return max(2, int(tw) - (int(tw) % 2)), max(2, int(th) - (int(th) % 2))
 
 
-def motion_focus_x(video_path: str, start: float, end: float) -> float:
+def motion_focus_x(video_path: str, start: float, end: float, box=None) -> float:
     """0..1 horizontal position of the on-screen action in [start,end]. 0.5 = centre (fallback)."""
     try:
         import numpy as np
@@ -3080,7 +3080,8 @@ def motion_focus_x(video_path: str, start: float, end: float) -> float:
         fb = w * h
         dur = max(0.5, float(end) - float(start))
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, float(start)):.2f}", "-t", f"{dur:.2f}",
-               "-i", str(video_path), "-an", "-vf", f"fps={fps},scale={w}:{h},format=gray",
+               "-i", str(video_path), "-an", "-vf",
+               (f"crop={box[0]}:{box[1]}:{box[2]}:{box[3]}," if box else "") + f"fps={fps},scale={w}:{h},format=gray",
                "-f", "rawvideo", "-"]
         p = subprocess.run(cmd, capture_output=True, timeout=60)
         raw = p.stdout or b""
@@ -3547,8 +3548,8 @@ def render_video(
 
     for ass_mode in (True, False):
         ascii_flag = not ass_mode
-        focus = motion_focus_x(source, start, end) if fit_mode == SMART_FIT else None
-        graph: list[str] = [build_frame_stage_filter("0:v", out_w, out_h, aspect, "vstage", fit_mode=fit_mode, crop_x_frac=focus)]
+        _stage, _cinfo = build_clean_frame_stage("0:v", "vstage", out_w, out_h, aspect, fit_mode, source, start, end, src_w, src_h)
+        graph: list[str] = [_stage]
         inputs: list[str] = ["-ss", str(round(float(start), 2)), "-i", source]
         next_idx = 1
         has_logo = bool(logo and Path(logo).exists())
@@ -3684,6 +3685,7 @@ def render_stitched_clip(
         return audio_cache[path]
 
     ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    clean_notes: list[str] = []
     seg_files: list[Path] = []
     concat_list_path = ws_dir / f"concat_{next(tempfile._get_candidate_names())}.txt"
     joined_raw_path = ws_dir / f"joined_{next(tempfile._get_candidate_names())}.mp4"
@@ -3700,51 +3702,66 @@ def render_stitched_clip(
             if status_cb:
                 status_cb(f"Segment {idx + 1}/{len(moments)} · {Path(m_src).name[:18]} ({s_v:.1f}s–{e_v:.1f}s)...")
 
-            seg_out = ws_dir / f"seg_{idx}_{next(tempfile._get_candidate_names())}.mp4"
-            focus = motion_focus_x(m_src, s_v, e_v) if fit_mode == SMART_FIT else None
             cover_f = src_hook_cover_filter("0:v", "vcov", *dims_for(m_src))
-            if cover_f:
-                vf_seg = cover_f + ";" + build_frame_stage_filter("vcov", out_w, out_h, aspect, "vseg", fit_mode=fit_mode, crop_x_frac=focus)
-            else:
-                vf_seg = build_frame_stage_filter("0:v", out_w, out_h, aspect, "vseg", fit_mode=fit_mode, crop_x_frac=focus)
-            af_seg = (
-                f"anullsrc=r=44100:cl=stereo:d={seg_d:.2f},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]"
-                if (mute_original or not src_has_audio)
-                else f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad=pad_dur={seg_d:.2f},atrim=0:{seg_d:.2f},asetpts=PTS-STARTPTS[aseg]"
-            )
-            seg_graph = f"{vf_seg};{af_seg}"
-            seg_cmd = [
-                "ffmpeg", "-y", "-ss", str(s_v), "-t", str(seg_d), "-i", m_src,
-                "-filter_complex", seg_graph,
-                "-map", "[vseg]", "-map", "[aseg]",
-                "-t", str(seg_d),
-                "-c:v", "libx264", "-preset", encode_preset, "-crf", str(int(crf)),
-                "-pix_fmt", "yuv420p",
-                "-r", "30",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart", str(seg_out),
-            ]
-            res = run_cmd(seg_cmd, timeout=300)
-            if res.returncode != 0 or not seg_out.exists() or seg_out.stat().st_size == 0:
-                no_aud_graph = (
-                    f"{vf_seg};"
-                    f"anullsrc=r=44100:cl=stereo:d={seg_d:.2f},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]"
+            in_lbl = "vcov" if cover_f else "0:v"
+
+            def _seg_vf(box_arg="auto", fit_override=None, _in=in_lbl, _cf=cover_f, _ms=m_src, _s=s_v, _e=e_v):
+                stage, binfo = build_clean_frame_stage(_in, "vseg", out_w, out_h, aspect, fit_mode, _ms, _s, _e,
+                                                       *dims_for(_ms), box=box_arg, fit_override=fit_override)
+                return ((_cf + ";") if _cf else "") + stage, binfo
+
+            def _encode_seg(vf_seg: str, _ms=m_src, _s=s_v, _d=seg_d, _sa=src_has_audio) -> Path:
+                seg_p = ws_dir / f"seg_{idx}_{next(tempfile._get_candidate_names())}.mp4"
+                af_seg = (
+                    f"anullsrc=r=44100:cl=stereo:d={_d:.2f},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]"
+                    if (mute_original or not _sa)
+                    else f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad=pad_dur={_d:.2f},atrim=0:{_d:.2f},asetpts=PTS-STARTPTS[aseg]"
                 )
-                res2 = run_cmd([
-                    "ffmpeg", "-y", "-ss", str(s_v), "-t", str(seg_d), "-i", m_src,
-                    "-filter_complex", no_aud_graph,
-                    "-map", "[vseg]", "-map", "[aseg]",
-                    "-t", str(seg_d),
-                    "-c:v", "libx264", "-preset", encode_preset, "-crf", str(int(crf)),
-                    "-pix_fmt", "yuv420p",
-                    "-r", "30",
-                    "-c:a", "aac", "-b:a", "128k",
-                    "-movflags", "+faststart", str(seg_out),
-                ], timeout=300)
-                if res2.returncode != 0 or not seg_out.exists() or seg_out.stat().st_size == 0:
-                    raise RuntimeError(res2.stderr[-1800:] or res.stderr[-1800:] or f"Failed segment {idx + 1}.")
+                tail = ["-map", "[vseg]", "-map", "[aseg]", "-t", str(_d), "-c:v", "libx264", "-preset", encode_preset,
+                        "-crf", str(int(crf)), "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k",
+                        "-movflags", "+faststart", str(seg_p)]
+                r1 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", f"{vf_seg};{af_seg}"] + tail, timeout=300)
+                if r1.returncode != 0 or not seg_p.exists() or seg_p.stat().st_size == 0:
+                    no_aud = (f"{vf_seg};anullsrc=r=44100:cl=stereo:d={_d:.2f},"
+                              "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]")
+                    r2 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", no_aud] + tail, timeout=300)
+                    if r2.returncode != 0 or not seg_p.exists() or seg_p.stat().st_size == 0:
+                        raise RuntimeError(r2.stderr[-1800:] or r1.stderr[-1800:] or f"Failed segment {idx + 1}.")
+                return seg_p
+
+            vf_first, binfo = _seg_vf()
+            seg_out = _encode_seg(vf_first)
+            if binfo.get("box"):
+                bw, bh = binfo["box"][0], binfo["box"][1]
+                clean_notes.append(f"Segment {idx + 1}: black bars trimmed (picture is {bw}×{bh}).")
+            # quality check on the finished segment: black still showing? then fix it properly
+            if (auto_clean_enabled() and not cover_f and aspect != "Keep original"
+                    and binfo.get("fit") in (SMART_FIT, FILL_FIT)):
+                try:
+                    bad = output_has_black_bars(str(seg_out))
+                except Exception:
+                    bad = False
+                if bad:
+                    box2 = detect_content_box(m_src, s_v, e_v, n=9, use_cache=False)
+                    if box2 and box2 != binfo.get("box"):
+                        vf_b, binfo = _seg_vf(box_arg=box2)
+                        seg_new = _encode_seg(vf_b)
+                        seg_out.unlink(missing_ok=True)
+                        seg_out = seg_new
+                        clean_notes.append(f"Segment {idx + 1}: black bars found after the cut, re-detected and trimmed.")
+                        try:
+                            bad = output_has_black_bars(str(seg_out))
+                        except Exception:
+                            bad = False
+                    if bad and binfo.get("box"):
+                        vf_c, binfo = _seg_vf(box_arg=binfo["box"], fit_override=AMBIENT_FIT)
+                        seg_new = _encode_seg(vf_c)
+                        seg_out.unlink(missing_ok=True)
+                        seg_out = seg_new
+                        clean_notes.append(f"Segment {idx + 1}: reshaped with a soft blurred background so no black shows.")
             seg_files.append(seg_out)
 
+        st.session_state["_clean_notes"] = list(clean_notes)
         if status_cb:
             status_cb("Joining stitched segments...")
         list_lines = [f"file '{sf.resolve().as_posix().replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'" for sf in seg_files]
@@ -4385,8 +4402,9 @@ def render_look_preview(source: str, at: float = 1.0) -> Path | None:
     out_w, out_h = resolve_target_dimensions(aspect, "720p HD", int(info.get("width") or 1280), int(info.get("height") or 720))
     fit = ss.get("vertical_fit_mode", SMART_FIT)
     t = max(0.0, min(float(at), max(0.0, float(info.get("duration") or 1.0) - 0.3)))
-    focus = motion_focus_x(source, t, t + 3.0) if fit == SMART_FIT else None
-    graph = [build_frame_stage_filter("0:v", out_w, out_h, aspect, "vstage", fit_mode=fit, crop_x_frac=focus)]
+    _stage, _cinfo = build_clean_frame_stage("0:v", "vstage", out_w, out_h, aspect, fit, source, t, t + 3.0,
+                                             int(info.get("width") or 1280), int(info.get("height") or 720))
+    graph = [_stage]
     inputs = ["-ss", f"{t:.2f}", "-i", source]
     logo = ss.get("logo_path")
     logo_idx = None
@@ -5164,6 +5182,7 @@ WM_TEXT_POSITIONS = ["Bottom centre (clears app buttons)", "Bottom left", "Botto
 EDIT_VERSIONS = ["Instagram · SFW (censor explicit words on screen)", "X · Full (no censoring)"]
 
 PRESET_DEFAULTS = {
+    "auto_clean_bars": True,
     "wm_text_enabled": False,
     "wm_text": "",
     "wm_text_opacity": 35,
@@ -6520,6 +6539,157 @@ def sync_auto_clip_count(source_key: str):
 
 init_state()
 persist_browser_workspace(st.session_state.get("workspace_key", ""))
+
+# ----------------------------- AUTO-CLEAN BLACK BARS (Shorts inside 16:9, letterboxed video...) ----------
+# A YouTube video or Short is often a vertical picture sitting inside a wider frame with black on the sides
+# (or a wide picture with black on top and bottom). Cutting a 9:16 clip straight from that frame would carry
+# the black into the clip. So, before reshaping:
+#   1) find where the real picture is (several sample frames, widest box wins so dark scenes are safe),
+#   2) trim the black away, 3) choose the fit that gives the cleanest 9:16 (near-9:16 picture -> fill it;
+#      otherwise full frame over a soft blurred background, never black bars, never stretched),
+#   4) after each cut, look at the result; if black is still there, redo that part with a stronger fix.
+FILL_FIT = "Fill & Crop (9:16 Zoom)"
+AMBIENT_FIT = "Fit All (Full Frame + Ambient Blur)"
+BARS_MIN_FRAC = 0.03      # a bar must take at least 3% of the width or height to be trimmed
+BARS_QA_FRAC = 0.05       # a finished clip with 5%+ black on a side is sent for a second pass
+
+
+def auto_clean_enabled() -> bool:
+    return bool(st.session_state.get("auto_clean_bars", True))
+
+
+def _oriented_dims(path: str) -> tuple[int, int]:
+    """Frame size as FFmpeg decodes it (phone videos can be stored rotated)."""
+    p = run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json", path], timeout=60)
+    data = json.loads(p.stdout or "{}")
+    st0 = (data.get("streams") or [{}])[0]
+    w, h = int(st0.get("width") or 0), int(st0.get("height") or 0)
+    rot = 0
+    try:
+        rot = int(float((st0.get("tags") or {}).get("rotate") or 0))
+    except Exception:
+        rot = 0
+    for sd in st0.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                rot = int(float(sd["rotation"]))
+            except Exception:
+                pass
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    return w, h
+
+
+def _cropdetect_boxes(path: str, times: list[float], win: float = 0.8) -> list[tuple[int, int, int, int]]:
+    """(w, h, x, y) of the non-black picture at each sample time (largest area seen in that short window)."""
+    boxes: list[tuple[int, int, int, int]] = []
+    for t in times:
+        try:
+            res = run_cmd(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{max(0.0, t):.2f}", "-t", f"{win:.2f}",
+                           "-i", path, "-an", "-vf", "fps=8,cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"], timeout=60)
+        except Exception:
+            continue
+        last = None
+        for m in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", res.stderr or ""):
+            last = tuple(int(v) for v in m.groups())
+        if last and last[0] > 0 and last[1] > 0:
+            boxes.append(last)  # type: ignore[arg-type]
+    return boxes
+
+
+def detect_content_box(path: str, start: float | None = None, end: float | None = None,
+                       n: int = 7, use_cache: bool = True) -> tuple[int, int, int, int] | None:
+    """(w, h, x, y) of the real picture if black bars were found, else None. Whole video unless start/end given."""
+    ss = st.session_state
+    cache = ss.setdefault("_bars_cache", {})
+    try:
+        stt = Path(path).stat()
+        key = f"{path}|{stt.st_mtime_ns}|{stt.st_size}|{start}|{end}|{n}"
+    except Exception:
+        return None
+    if use_cache and key in cache:
+        v = cache[key]
+        return tuple(v) if v else None  # type: ignore[return-value]
+    result = None
+    try:
+        W, H = _oriented_dims(path)
+        if start is None or end is None:
+            dur = float(probe_video(path).get("duration") or 0.0)
+            s0, e0 = 0.0, max(0.0, dur - 1.0)
+            fracs = [0.08 + 0.84 * i / max(1, n - 1) for i in range(n)]
+            times = [s0 + (e0 - s0) * f for f in fracs]
+        else:
+            span = max(0.2, float(end) - float(start) - 0.8)
+            times = [float(start) + span * (0.05 + 0.9 * i / max(1, n - 1)) for i in range(n)]
+        boxes = _cropdetect_boxes(path, times)
+        if W > 0 and H > 0 and len(boxes) >= max(2, n // 2):
+            x0 = min(b[2] for b in boxes)
+            y0 = min(b[3] for b in boxes)
+            x1 = max(b[2] + b[0] for b in boxes)
+            y1 = max(b[3] + b[1] for b in boxes)
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+            w, h = (x1 - x0) - ((x1 - x0) % 2), (y1 - y0) - ((y1 - y0) % 2)
+            big_enough = w >= 0.30 * W and h >= 0.30 * H
+            has_bars = (W - w) / W >= BARS_MIN_FRAC or (H - h) / H >= BARS_MIN_FRAC
+            if big_enough and has_bars:
+                result = (int(w), int(h), int(x0), int(y0))
+    except Exception:
+        result = None
+    cache[key] = list(result) if result else None
+    return result
+
+
+def output_has_black_bars(path: str, thr: float = BARS_QA_FRAC) -> bool:
+    """Look at a finished clip: is there still black on a side?"""
+    info = probe_video(path)
+    W, H, dur = int(info.get("width") or 0), int(info.get("height") or 0), float(info.get("duration") or 0.0)
+    if W <= 0 or H <= 0 or dur <= 0.5:
+        return False
+    boxes = _cropdetect_boxes(path, [dur * f for f in (0.2, 0.5, 0.8)], win=min(0.8, dur / 4))
+    if len(boxes) < 2:
+        return False
+    x0, y0 = min(b[2] for b in boxes), min(b[3] for b in boxes)
+    x1, y1 = max(b[2] + b[0] for b in boxes), max(b[3] + b[1] for b in boxes)
+    return max(x0 / W, (W - x1) / W, y0 / H, (H - y1) / H) >= thr
+
+
+def clean_fit_mode(fit_mode: str, cw: int, ch: int, out_w: int, out_h: int) -> str:
+    """Pick the fit that never shows black bars and never stretches the picture."""
+    try:
+        ca, tgt = cw / float(ch), out_w / float(out_h)
+        ratio = max(ca, tgt) / min(ca, tgt)
+    except Exception:
+        return fit_mode
+    if ratio <= 1.15:                       # picture already (almost) the target shape: fill it, tiny crop
+        return SMART_FIT if fit_mode == SMART_FIT else FILL_FIT
+    if fit_mode in ("Letterbox Fit", "Fit All (Pure Full Frame)"):   # these would add black bars or stretch
+        return AMBIENT_FIT
+    return fit_mode
+
+
+def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: int, aspect: str, fit_mode: str,
+                            source: str, start: float, end: float, src_w: int, src_h: int,
+                            box="auto", fit_override: str | None = None) -> tuple[str, dict]:
+    """Frame stage that first trims black bars (if any) and then reshapes. Returns (filter, info)."""
+    if fit_override:
+        fit_mode = fit_override
+    if not auto_clean_enabled() or aspect == "Keep original":
+        focus = motion_focus_x(source, start, end) if fit_mode == SMART_FIT else None
+        return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=fit_mode, crop_x_frac=focus),
+                {"box": None, "fit": fit_mode, "src": (src_w, src_h)})
+    if box == "auto":
+        box = detect_content_box(source)
+    cw, ch = (box[0], box[1]) if box else (int(src_w or 0) or 1, int(src_h or 0) or 1)
+    fit_use = clean_fit_mode(fit_mode, cw, ch, out_w, out_h)
+    focus = motion_focus_x(source, start, end, box=box) if fit_use == SMART_FIT else None
+    pre, lab = "", in_label
+    if box:
+        pre = f"[{in_label}]crop={box[0]}:{box[1]}:{box[2]}:{box[3]},setsar=1[{out_label}_trim];"
+        lab = f"{out_label}_trim"
+    stage = pre + build_frame_stage_filter(lab, out_w, out_h, aspect, out_label, fit_mode=fit_use, crop_x_frac=focus)
+    return stage, {"box": box, "fit": fit_use, "src": (src_w, src_h)}
+
 
 # ----------------------------- FRESH START: NEW JOB, RE-CLIP CLEAN, REMOVE LOGO -----------------
 # Nothing from the last job should decide the next one. These tools wipe exactly what belongs to a job
@@ -8322,6 +8492,9 @@ if page == "Campaign & Auto-Clipper":
             )
         with q_col2:
             fit_mode = st.selectbox("9:16 Frame Fit", FIT_MODES, key="vertical_fit_mode")
+            st.checkbox("🧼 Auto-clean black bars", key="auto_clean_bars",
+                        help="Finds black bars in the source (a Short inside a 16:9 frame, letterboxing...), trims them, reshapes the clip "
+                             "so no black shows, and re-checks every cut. Recommended.")
         with q_col3:
             sharp_crf = st.slider("Quality CRF (18–26)", 18, 26, 22, key="wf_sharp_crf")
         with q_col4:
@@ -8457,6 +8630,8 @@ if page == "Campaign & Auto-Clipper":
                         logo_watermark_mode=wm_mode_now,
                         status_cb=_on_stage_msg,
                     )
+                    for _cn in st.session_state.pop("_clean_notes", []) or []:
+                        tally_msgs.append(f"Clip {clip_num_global}: {_cn}")
 
                     mu = dict(st.session_state.get("mix_used_windows") or {})
                     for m in moments:
@@ -8619,6 +8794,9 @@ elif page == "Manual Clipper (Start → End)":
         with b:
             aspect = st.selectbox("Aspect ratio", ["9:16 Vertical", "16:9 Landscape", "1:1 Square", "4:5 Portrait", "Keep original"], key="ed_aspect")
             fit_mode_ed = st.selectbox("9:16 Frame Fit", FIT_MODES, key="ed_fit_mode")
+            st.checkbox("🧼 Auto-clean black bars", key="auto_clean_bars",
+                        help="Finds black bars in the source, trims them and reshapes the clip so no black shows. Recommended.",
+                        )
             resolution = st.selectbox("Output Resolution", ["720p HD", "1080p Full HD", "4K Ultra Sharp", "Match Source (Zero Resize Loss)"], key="ed_resolution")
             crf = st.slider("Quality CRF (18–26, 22 = fast & crisp)", 18, 26, 22, key="ed_crf")
             add_logo = st.checkbox("Include standard corner logo watermark", value=bool(st.session_state.logo_path), key="ed_add_logo")
