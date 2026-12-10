@@ -365,6 +365,10 @@ def _cb_delete_look(sel_key: str) -> None:
         st.session_state[sel_key] = next(iter(LOOK_PRESETS))
 
 
+# Optional overlays: every one of these can be switched off, before extraction and per clip after it.
+OPT_DEFAULTS = {"opt_hook_on": True, "opt_subs_on": False, "opt_copy_on": True}
+OPT_KEYS = list(OPT_DEFAULTS.keys())
+STATE_FIELDS += OPT_KEYS
 STATE_FIELDS += list(STYLE_DEFAULTS.keys()) + ["custom_looks"]
 
 
@@ -690,6 +694,8 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = st.session_state.get(k, PRESET_DEFAULTS[k])
     for k in SRC_HOOK_KEYS:
         payload[k] = st.session_state.get(k, SRC_HOOK_DEFAULTS[k])
+    for k in OPT_KEYS:
+        payload[k] = bool(st.session_state.get(k, OPT_DEFAULTS[k]))
     return payload
 
 
@@ -777,6 +783,12 @@ def apply_state_payload(data: dict) -> bool:
         st.session_state["caption_position"] = CAPTION_POSITIONS[0]
     if not isinstance(st.session_state.get("custom_looks"), dict):
         st.session_state["custom_looks"] = {}
+
+    if "opt_subs_on" not in data:
+        st.session_state["opt_subs_on"] = bool(data.get("burn_subtitles_chk_v2") or data.get("full_srt_cues"))
+    for _ok, _ov in OPT_DEFAULTS.items():
+        if st.session_state.get(_ok) is None:
+            st.session_state[_ok] = _ov
 
     cnt = max(1, min(6, int(data.get("auto_clip_count") or 2)))
     st.session_state["auto_clip_count"] = cnt
@@ -3364,6 +3376,7 @@ def append_overlays_and_subs(
     subtitle_accent_colour: str = "Creator Yellow",
     logo_watermark_mode: str = "Standard Corner (Subtle)",
     hook_fade: bool | None = None,
+    text_wm: bool = True,
 ) -> tuple[str, str | None]:
     current = current_label
     srt_file: Path | None = None
@@ -3412,7 +3425,7 @@ def append_overlays_and_subs(
         graph.append(f"[{current}][logo]overlay={lxy}:format=auto{lena}[vlogo]")
         current = "vlogo"
 
-    _wm_f = text_watermark_filter(out_w, out_h, temp_text_files)
+    _wm_f = text_watermark_filter(out_w, out_h, temp_text_files) if text_wm else None
     if _wm_f:
         graph.append(f"[{current}]{_wm_f}[vwm]")
         current = "vwm"
@@ -3792,6 +3805,7 @@ def render_stitched_clip(
             or has_logo
             or mute_original
             or has_vo
+            or wm_active()
             or abs(float(orig_volume or 1.0) - 1.0) > 0.02
         )
 
@@ -4224,6 +4238,9 @@ def init_state():
         "custom_hook_fallback": "",
         "force_custom_hook": False,
         "burn_subtitles_chk_v2": False,
+        "opt_hook_on": True,
+        "opt_subs_on": False,
+        "opt_copy_on": True,
         "subtitle_language": "English (Default)",
         "onscreen_caption_size": 32,
         "subtitle_accent_colour": "Creator Yellow",
@@ -5387,6 +5404,83 @@ def _wm_clean_text() -> str:
     return txt.strip()
 
 
+def wm_active() -> bool:
+    """True when the text watermark is switched on AND has text."""
+    return bool(st.session_state.get("wm_text_enabled") and _wm_clean_text())
+
+
+def hook_wanted() -> bool:
+    return bool(st.session_state.get("opt_hook_on", True))
+
+
+def subs_wanted() -> bool:
+    return bool(st.session_state.get("opt_subs_on", False))
+
+
+def copy_wanted() -> bool:
+    return bool(st.session_state.get("opt_copy_on", True))
+
+
+def empty_copy_pack(style: str = "Hook / Viral") -> dict:
+    return {"caption_style": style, "youtube": "", "instagram": "", "facebook": "", "caption": "", "description": ""}
+
+
+def _cb_opt_sync(canon: str, wkey: str) -> None:
+    st.session_state[canon] = bool(st.session_state.get(wkey))
+
+
+def _opt_checkbox(label: str, canon: str, default: bool, help_txt: str) -> None:
+    """Checkbox whose value lives in a normal session key, so it survives moving between pages."""
+    ss = st.session_state
+    wkey = f"w_{canon}"
+    ss[wkey] = bool(ss.get(canon, default))
+    st.checkbox(label, key=wkey, help=help_txt, on_change=_cb_opt_sync, args=(canon, wkey))
+
+
+def render_overlay_options(prefix: str = "oo", show: tuple = ("hook", "subs", "wm", "copy")) -> None:
+    """One switchboard for everything that is written on a video. Each item is optional."""
+    ss = st.session_state
+    with st.expander("🎚️ What goes on the video · every item is optional", expanded=True):
+        st.caption("Not every video needs a hook, subtitles or text on screen. Untick what you do not want; it is left off new clips. "
+                   "You can still switch it on or off for one single clip, before extracting and after.")
+        cols = st.columns(len(show))
+        i = 0
+        if "hook" in show:
+            with cols[i]:
+                _opt_checkbox("🪝 Hook banner", "opt_hook_on", True, "The headline banner at the start of the clip.")
+            i += 1
+        if "subs" in show:
+            with cols[i]:
+                _opt_checkbox("💬 Subtitles / on-screen captions", "opt_subs_on", False,
+                              "Burns the spoken words (or your uploaded SRT) into the picture.")
+            i += 1
+        if "wm" in show:
+            with cols[i]:
+                _opt_checkbox("💧 Text watermark", "wm_text_enabled", False,
+                              "The small brand text. Type it in Quick presets → Text watermark.")
+            i += 1
+        if "copy" in show:
+            with cols[i]:
+                _opt_checkbox("✍️ Write social captions", "opt_copy_on", True,
+                              "Writes the YouTube / Instagram / Facebook text for each clip. Off = left empty.")
+            i += 1
+        notes = []
+        if "hook" in show and not ss.get("opt_hook_on", True):
+            notes.append("Hook banner is **off**: new clips get no hook.")
+        if "subs" in show:
+            if not ss.get("opt_subs_on", False):
+                notes.append("Subtitles are **off**." + (" An SRT is loaded; tick Subtitles to burn it in." if ss.get("full_srt_cues") else ""))
+            elif not ss.get("full_srt_cues") and not any((s.get("transcript") for s in (ss.get("source_videos") or []))):
+                notes.append("Subtitles are on. With no SRT and no speech transcript they are built from the clip text.")
+        if "wm" in show:
+            if ss.get("wm_text_enabled") and not _wm_clean_text():
+                notes.append("Text watermark is on but empty. Type the text in Quick presets → Text watermark.")
+            elif not ss.get("wm_text_enabled"):
+                notes.append("Text watermark is **off**.")
+        for n in notes:
+            st.caption("• " + n)
+
+
 def text_watermark_filter(out_w: int, out_h: int, temp_files: list) -> str | None:
     """drawtext filter for the plain-text watermark (e.g. mumwhisperer, no @, 35% opacity, small, near the bottom)."""
     ss = st.session_state
@@ -5549,8 +5643,8 @@ def render_presets_studio(prefix: str = "ps") -> None:
         st.caption("Tip: keep the hook banner clean and punchy for the first 3–8 seconds. Colours, size and opacity: Look Studio.")
 
     with t_wm:
-        ss["wm_text_enabled"] = bool(st.checkbox("Add a text watermark to rendered clips",
-                                                 value=bool(ss.get("wm_text_enabled")), key=f"{prefix}_wm_on"))
+        if not ss.get("wm_text_enabled"):
+            st.info("The text watermark is OFF. Tick **💧 Text watermark** in *What goes on the video* to use it.")
         ss["wm_text"] = st.text_input("Watermark text", value=str(ss.get("wm_text") or ""), key=f"{prefix}_wm_text",
                                       placeholder="your brand text", max_chars=40)
         ss["wm_text_strip_at"] = bool(st.checkbox("Remove any @ from the text (Instagram flags @ watermarks)",
@@ -5675,12 +5769,16 @@ def qa_for_clip(cl: dict, platform: str) -> list[tuple[str, str]]:
             out.append(("ok", f"Hook text “{meta.get('hook')}” shows in the first {float(secs):.0f}s."))
         else:
             out.append(("warn", f"Hook text “{meta.get('hook')}” stays on the whole clip; the brief wants a short opening hook."))
+    elif meta.get("hook_enabled") is False or meta.get("hook_removed"):
+        out.append(("info", "No hook on this clip (turned off by choice)."))
     else:
         out.append(("warn", "No hook text recorded for this clip (imported or manual clip without a hook)."))
     wm = meta.get("wm_text")
     if wm:
         ok = "@" not in wm and 25 <= int(meta.get("wm_opacity", 0)) <= 45
         out.append(("ok" if ok else "warn", f"Watermark text “{wm}” at {meta.get('wm_opacity')}% opacity" + ("" if ok else " (aim: no @, about 35%)") + "."))
+    elif meta.get("wm_enabled") is False:
+        out.append(("info", "No text watermark on this clip (turned off by choice)."))
     else:
         out.append(("warn", "No text watermark on this clip. Turn it on in Quick Presets and re-render, or stamp it below."))
     if meta.get("music_applied"):
@@ -6303,7 +6401,7 @@ def _auto_cues_for_clip(cl: dict, dur: float, w: int, h: int) -> list[tuple]:
 
 
 def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: list[tuple] | None,
-                           use_logo: bool, use_voiceover: bool) -> tuple[dict, str]:
+                           use_logo: bool, use_voiceover: bool, text_wm: bool | None = None) -> tuple[dict, str]:
     """Rebuild a clip from its clean (no hook / no subtitles) video with exactly the overlays you choose."""
     ss = st.session_state
     clean = cl.get("clean_path")
@@ -6323,12 +6421,15 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
     vo = ss.get("voiceover_audio_path") if use_voiceover else None
     has_vo = bool(vo and Path(vo).exists())
     hook_text = str(hook_text or "").strip()
+    if text_wm is None:   # keep whatever this clip already had
+        text_wm = bool((cl.get("meta") or {}).get("wm_text"))
+    wm_apply = bool(text_wm and wm_active())
     ws_dir = workspace_dir(ss.get("workspace_key", "default"))
     stem = safe_name(Path(cl.get("path") or base).stem).split("_edit_")[0]
     out_mp4 = ws_dir / f"{stem}_edit_{next(tempfile._get_candidate_names())}.mp4"
     out_srt = ws_dir / f"{out_mp4.stem}.srt"
 
-    if not (hook_text or cues or has_logo or has_vo):
+    if not (hook_text or cues or has_logo or has_vo or wm_apply):
         shutil.copy2(base, out_mp4)
         saved_srt = None
     else:
@@ -6358,6 +6459,7 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
                     ascii_only=(not ass_mode), use_ass=ass_mode,
                     subtitle_accent_colour=ss.get("subtitle_accent_colour", "Creator Yellow"),
                     logo_watermark_mode=ss.get("logo_watermark_mode", "Standard Corner (Subtle)"),
+                    text_wm=wm_apply,
                 )
                 a_label, custom_audio = build_audio_stage(
                     graph=graph, inputs=inputs, input_spec="0:a", clip_duration=dur,
@@ -6391,6 +6493,13 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
     upd["end"] = round(float(cl.get("start", 0.0) or 0.0) + dur, 2)
     meta["hook"] = hook_text
     meta["hook_removed"] = not bool(hook_text)
+    meta["hook_enabled"] = bool(hook_text)
+    meta["wm_enabled"] = bool(wm_apply)
+    if wm_apply:
+        meta["wm_text"] = _wm_clean_text()
+        meta["wm_opacity"] = int(ss.get("wm_text_opacity", 35))
+    else:
+        meta.pop("wm_text", None)
     meta["subtitles_burned_en"] = bool(cues)
     meta["logo_applied_post_render"] = bool(has_logo)
     meta.pop("pro_edits", None)
@@ -6399,7 +6508,8 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
     upd.pop("pro_orig_span", None)
     if old and old != str(out_mp4) and old != clean and "_edit_" in Path(old).name and Path(old).exists():
         Path(old).unlink(missing_ok=True)
-    bits = [("hook: " + hook_text[:28]) if hook_text else "no hook", f"{len(cues)} subtitle line(s)" if cues else "no subtitles"]
+    bits = [("hook: " + hook_text[:28]) if hook_text else "no hook", f"{len(cues)} subtitle line(s)" if cues else "no subtitles",
+            "text watermark" if wm_apply else "no text watermark"]
     return upd, "Done · " + " · ".join(bits)
 
 
@@ -6435,7 +6545,7 @@ def render_caption_editor() -> None:
     has_vo_file = bool(ss.get("voiceover_audio_path") and Path(ss["voiceover_audio_path"]).exists())
     hook_secs_default = 8.0
 
-    def _run(hook_text: str, hook_secs: float, cues, logo_on: bool, vo_on: bool, targets: list[int]) -> None:
+    def _run(hook_text: str, hook_secs: float, cues, logo_on: bool, vo_on: bool, targets: list[int], wm_on=None) -> None:
         msgs = []
         with st.spinner(f"Rebuilding {len(targets)} clip(s)..."):
             for ti in targets:
@@ -6448,7 +6558,7 @@ def render_caption_editor() -> None:
                     except Exception:
                         tcues = []
                 rec, msg = compose_clip_from_base(tcl, hook_text if hook_text != "__CURRENT__" else str((tcl.get("meta") or {}).get("hook") or ""),
-                                                  hook_secs, tcues, logo_on, vo_on)
+                                                  hook_secs, tcues, logo_on, vo_on, wm_on)
                 ss["clips"][ti] = rec
                 msgs.append(f"Clip {ti + 1}: {msg}")
         save_workspace_state(checkpoint_label="caption_editor")
@@ -6457,6 +6567,7 @@ def render_caption_editor() -> None:
 
     st.markdown("**Quick fixes**")
     qa, qb, qc, qd = st.columns(4)
+    has_wm_text = wm_active()
     with qa:
         if st.button("🧽 Remove hook", width="stretch", key=f"ce_q_hook_{kk}"):
             _run("", hook_secs_default, _auto_cues_for_clip if meta.get("subtitles_burned_en") else None, has_logo_file, has_vo_file, [idx])
@@ -6465,13 +6576,13 @@ def render_caption_editor() -> None:
             _run("__CURRENT__", hook_secs_default, None, has_logo_file, has_vo_file, [idx])
     with qc:
         if st.button("🧼 Clean video (no hook, no subtitles)", width="stretch", key=f"ce_q_both_{kk}"):
-            _run("", hook_secs_default, None, has_logo_file, has_vo_file, [idx])
+            _run("", hook_secs_default, None, has_logo_file, has_vo_file, [idx], False)
     with qd:
         if st.button("🏷️❌ Remove logo", width="stretch", key=f"ce_q_logo_{kk}", disabled=not has_clean,
                      help="Lifts the logo off this clip. Hook and subtitles stay."):
             _run("__CURRENT__", hook_secs_default, _auto_cues_for_clip if meta.get("subtitles_burned_en") else None, False, has_vo_file, [idx])
 
-    st.markdown("**Or set exactly what you want**")
+    st.markdown("**Or set exactly what you want** · every part is optional: no hook, no subtitles, no text watermark, no logo is a valid choice")
     hc, sc = st.columns(2, gap="large")
     with hc:
         st.markdown("🪝 **Hook banner**")
@@ -6493,14 +6604,18 @@ def render_caption_editor() -> None:
                                    placeholder="First line shown...\nSecond line shown...\nThird line shown...")
         elif sub_mode == "Upload my SRT":
             up_srt = st.file_uploader("SRT file (times start at 00:00 for this clip)", type=["srt"], key=f"ce_srt_{kk}")
-    o1, o2 = st.columns(2)
+    o1, o2, o3 = st.columns(3)
     with o1:
         logo_on = st.checkbox("Show my logo", value=has_logo_file, disabled=not has_logo_file, key=f"ce_logo_{kk}")
     with o2:
+        wm_on = st.checkbox("Show my text watermark", value=bool(meta.get("wm_text")) and has_wm_text,
+                            disabled=not has_wm_text, key=f"ce_wm_{kk}",
+                            help="Needs the watermark text (Quick presets → Text watermark) and the 💧 switch turned on." if not has_wm_text else None)
+    with o3:
         vo_on = st.checkbox("Add my Stage 6 voiceover", value=False, disabled=not has_vo_file, key=f"ce_vo_{kk}")
     all_clips = st.checkbox("Apply the same choice to ALL clips (hook text and subtitles typed by you are shared)", key=f"ce_all_{kk}")
 
-    if st.button("✅ Apply hook & subtitle changes", type="primary", width="stretch", key=f"ce_apply_{kk}"):
+    if st.button("✅ Apply changes to this clip", type="primary", width="stretch", key=f"ce_apply_{kk}"):
         if hook_mode == "No hook":
             hook_text = ""
         elif hook_mode == "Write my own hook":
@@ -6526,7 +6641,7 @@ def render_caption_editor() -> None:
                 st.error(f"SRT problem: {exc}")
                 return
         targets = list(range(len(clips))) if all_clips else [idx]
-        _run(hook_text, hook_secs, cues, logo_on, vo_on, targets)
+        _run(hook_text, hook_secs, cues, logo_on, vo_on, targets, bool(wm_on))
 
 
 def sync_auto_clip_count(source_key: str):
@@ -6825,6 +6940,8 @@ def _cb_new_job() -> None:
         _reset_text_state()
     if not keep_music:
         ss["music_path"], ss["music_name"] = None, None
+    for _ok, _ov in OPT_DEFAULTS.items():
+        ss[_ok] = _ov
     _purge_widget_keys(prefixes=JOB_KEY_PREFIXES, regexes=(_JOB_UPLOADER_RE, _HOOK_WIDGET_RE))
     new_key = "session_" + uuid.uuid4().hex[:12]
     ss["workspace_key"] = new_key
@@ -8476,6 +8593,7 @@ if page == "Campaign & Auto-Clipper":
                 if not u_l and not o_l:
                     st.caption("No spots used yet.")
 
+        render_overlay_options("s3")
         render_src_hook_panel("s3", mix_slots_now)
         with st.expander("🎨 Look Studio · logo, hook banner & captions (size, position, bold, colours, preview)", expanded=False):
             render_look_studio("s3")
@@ -8521,18 +8639,27 @@ if page == "Campaign & Auto-Clipper":
                 st.caption(f"⚠️ Only {len(moments)} moment(s) fit this clip length (you asked for {cand.get('requested_moments')}).")
             if cand.get("relaxed"):
                 st.caption("♻️ Most fresh footage is already used, so this pick reuses the least-used spots in a new combination.")
+            g_hook, g_subs = hook_wanted(), subs_wanted()
+            oc1, oc2 = st.columns(2)
+            with oc1:
+                cand["hook_on"] = bool(st.checkbox("🪝 Hook on this clip", value=g_hook,
+                                                   key=f"c_hook_on_{cand.get('cid', idx)}_{int(g_hook)}"))
+            with oc2:
+                cand["subs_on"] = bool(st.checkbox("💬 Subtitles on this clip", value=g_subs,
+                                                   key=f"c_subs_on_{cand.get('cid', idx)}_{int(g_subs)}"))
             edited_hook = st.text_input(
                 f"Hook banner for {cand.get('title', f'Mix Stitch #{idx+1}')} (edit anytime before stitching)",
                 value=own_hook_text() or cand.get("hook", ""),
                 max_chars=64,
                 key=cand_hook_key(cand, idx),
+                disabled=not cand["hook_on"],
             )
             cand["hook"] = edited_hook
 
         if st.button("⚡ Generate / Mix Clips in Section 3", type="primary", width="stretch", key="wf_extract_clips_btn"):
             save_named_checkpoint("Before Section 3 Stitch")
-            use_subs_now = bool(st.session_state.get("burn_subtitles_chk_v2", False) or st.session_state.get("full_srt_cues"))
-            if use_subs_now:
+            use_subs_any = any(bool(c.get("subs_on", subs_wanted())) for c in cands)
+            if use_subs_any:
                 ensure_transcripts()
             transcripts_map = all_transcripts()
 
@@ -8573,6 +8700,8 @@ if page == "Campaign & Auto-Clipper":
                     m.get("text") or transcript_slice(transcripts_map.get(m.get("source")), float(m["start"]), float(m["end"]))
                     for m in moments
                 ))
+                use_subs_now = bool(cand.get("subs_on", subs_wanted()))
+                hook_on_now = bool(cand.get("hook_on", hook_wanted()))
                 raw_cand_hook = (st.session_state.get(cand_hook_key(cand, idx)) or cand.get("hook") or "").strip()
                 if st.session_state.get("force_custom_hook") and (st.session_state.get("custom_hook_fallback") or "").strip():
                     raw_cand_hook = st.session_state.get("custom_hook_fallback", "").strip()
@@ -8584,9 +8713,13 @@ if page == "Campaign & Auto-Clipper":
                     custom_hook=str(st.session_state.get("custom_hook_fallback") or ""),
                     force_custom=bool(st.session_state.get("force_custom_hook", False)),
                 )
+                if not hook_on_now:
+                    final_hook = ""
 
                 wrap_chars = 26 if default_asp in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
-                if st.session_state.get("full_srt_cues"):
+                if not use_subs_now:
+                    cues = []
+                elif st.session_state.get("full_srt_cues"):
                     cues = srt_cues_for_stitched_clip(
                         st.session_state.full_srt_cues, moments, max_chars=wrap_chars,
                         active_path=st.session_state.source_video,
@@ -8596,10 +8729,10 @@ if page == "Campaign & Auto-Clipper":
                         transcript=st.session_state.transcript,
                         moments=moments,
                         max_chars=wrap_chars,
-                        fallback_text=all_spoken or final_hook,
+                        fallback_text=all_spoken or final_hook or str(cand.get("title") or ""),
                         clip_duration=stitched_sec,
                         transcripts=transcripts_map,
-                    ) if use_subs_now else []
+                    )
 
                 try:
                     def _on_stage_msg(msg: str, c_idx: int = clip_num_global):
@@ -8658,6 +8791,7 @@ if page == "Campaign & Auto-Clipper":
                         "muted": bool(st.session_state.get("mute_original_audio", False)),
                         "subtitles_burned_en": bool(use_subs_now and saved_srt),
                         "hook": final_hook,
+                        "hook_enabled": bool(final_hook),
                         "transcript_excerpt": all_spoken,
                         "actual_seconds": round(actual_sec, 1),
                     }
@@ -8669,7 +8803,7 @@ if page == "Campaign & Auto-Clipper":
                         custom_instructions=str(st.session_state.caption_instructions or ""),
                         clip_index=clip_num_global - 1,
                         caption_style="Hook / Viral",
-                    )
+                    ) if copy_wanted() else empty_copy_pack()
                     rec = {
                         "name": f"{clip_meta['title']} ({default_asp})",
                         "path": str(out_file),
@@ -8689,6 +8823,7 @@ if page == "Campaign & Auto-Clipper":
                     }
                     rec, _mus_msg = maybe_apply_music(rec)
                     rec.setdefault("meta", {}).update(snapshot_preset_meta())
+                    rec["meta"]["wm_enabled"] = wm_active()
                     if _mus_msg:
                         tally_msgs.append(f"Clip {clip_num_global}: {_mus_msg}")
                     rendered_now.append(rec)
@@ -8778,6 +8913,8 @@ elif page == "Manual Clipper (Start → End)":
                 float(start) + float(src_offset_ed),
                 float(end) + float(src_offset_ed),
             )
+            ed_hook_on = st.checkbox("🪝 Add a hook banner to this clip", value=hook_wanted(),
+                                     key=f"ed_hook_on_{int(hook_wanted())}")
             hook_line = st.text_input(
                 "Top hook banner text",
                 value=pick_good_hook(
@@ -8789,8 +8926,10 @@ elif page == "Manual Clipper (Start → End)":
                     force_custom=bool(st.session_state.get("force_custom_hook", False)),
                 ),
                 key="ed_hook_line",
+                disabled=not ed_hook_on,
             )
-            hook_dur_opt = st.selectbox("Top hook duration", ["3s Hook (first 3 seconds)", "8s Banner", "Full Clip Banner"], key="ed_hook_dur")
+            hook_dur_opt = st.selectbox("Top hook duration", ["3s Hook (first 3 seconds)", "8s Banner", "Full Clip Banner"], key="ed_hook_dur",
+                                        disabled=not ed_hook_on)
         with b:
             aspect = st.selectbox("Aspect ratio", ["9:16 Vertical", "16:9 Landscape", "1:1 Square", "4:5 Portrait", "Keep original"], key="ed_aspect")
             fit_mode_ed = st.selectbox("9:16 Frame Fit", FIT_MODES, key="ed_fit_mode")
@@ -8801,9 +8940,11 @@ elif page == "Manual Clipper (Start → End)":
             crf = st.slider("Quality CRF (18–26, 22 = fast & crisp)", 18, 26, 22, key="ed_crf")
             add_logo = st.checkbox("Include standard corner logo watermark", value=bool(st.session_state.logo_path), key="ed_add_logo")
             wm_mode_ed = st.selectbox("Logo watermark style", LOGO_WATERMARK_MODES, key="logo_watermark_mode")
-            add_sub = st.checkbox("Use full-video SRT on this clip (Optional)", value=bool(st.session_state.get("full_srt_cues")), key="ed_add_sub")
+            add_sub = st.checkbox("💬 Subtitles on this clip (optional)", value=subs_wanted(), key=f"ed_add_sub_{int(subs_wanted())}",
+                                  help="Uses your SRT if one is loaded, otherwise the speech transcript.")
             mute_ed = st.checkbox("Stage 6: Mute original video audio", value=bool(st.session_state.get("mute_original_audio", False)), key="ed_mute_orig")
 
+        render_overlay_options("man", show=("wm", "copy"))
         with st.expander("🧩 Quick presets · hooks, text watermark, Instagram-safe text, names", expanded=False):
             render_presets_studio("man")
         with st.expander("🎵 Background track", expanded=False):
@@ -8825,12 +8966,12 @@ elif page == "Manual Clipper (Start → End)":
                             float(end) + float(src_offset_ed),
                         )
                     )
-                    final_hook = normalize_english_subtitle_text((hook_line or "").strip()) or pick_good_hook(
+                    final_hook = (normalize_english_subtitle_text((hook_line or "").strip()) or pick_good_hook(
                         spoken_now,
                         brief=str(st.session_state.brief or ""),
                         analysis=st.session_state.brief_analysis,
                         clip_index=clip_idx - 1,
-                    )
+                    )) if ed_hook_on else ""
                     wrap_chars = 26 if aspect in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
                     cues = []
                     if add_sub:
@@ -8897,6 +9038,7 @@ elif page == "Manual Clipper (Start → End)":
                         "muted": bool(mute_ed),
                         "subtitles_burned_en": bool(add_sub and saved_srt),
                         "hook": final_hook,
+                        "hook_enabled": bool(final_hook),
                         "transcript_excerpt": spoken_now,
                     }
                     copy_pack = generate_multi_platform_copy(
@@ -8907,7 +9049,7 @@ elif page == "Manual Clipper (Start → End)":
                         custom_instructions=str(st.session_state.caption_instructions or ""),
                         clip_index=clip_idx - 1,
                         caption_style="Hook / Viral",
-                    )
+                    ) if copy_wanted() else empty_copy_pack()
                     st.session_state.clips.append({
                         "name": f"{clip_name} ({aspect})", "path": str(out), "clean_path": str(out.with_name(out.stem + "_clean.mp4")), "srt_path": saved_srt,
                         "start": start, "end": end, "source_offset": float(src_offset_ed), "aspect": aspect, "resolution": resolution,
@@ -8986,6 +9128,7 @@ elif page == "Brand Kit & Settings":
     st.divider()
     render_srt_and_logo_beside(key_prefix="brandkit_beside", title="Brand Kit: SRT & Logo Side-by-Side")
     st.selectbox("Default Logo Watermark Mode", LOGO_WATERMARK_MODES, key="logo_watermark_mode")
+    render_overlay_options("bk")
     render_look_studio("bk")
     render_presets_studio("bk")
     st.text_input("Brand Name", key="brand_name")
@@ -9301,9 +9444,10 @@ if page == "Videos Extracted":
         st.divider()
         st.subheader("Section 5 · Creator-Style English Captions & Burn-In")
         st.caption("Tip: full control of caption colours, bold, position and the hook banner lives in **Look Studio** (Brand Kit & Settings, or Section 3).")
+        render_overlay_options("ve")
         s5_c1, s5_c2, s5_c3, s5_c4 = st.columns([1.25, 1.0, 1.2, 1.15])
         with s5_c1:
-            st.checkbox("Auto-include English subtitles on future renders", key="burn_subtitles_chk_v2")
+            st.caption("Subtitles for new clips: use the switchboard above.")
         with s5_c2:
             st.selectbox("Subtitle Language", ["English (Default)"], key="subtitle_language")
         with s5_c3:
