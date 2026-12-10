@@ -4368,6 +4368,8 @@ def render_srt_and_logo_beside(key_prefix: str = "beside", title: str = "SRT & L
                 st.error(f"Logo error: {exc}")
         if st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists():
             st.image(st.session_state["logo_path"], caption=st.session_state.get("logo_name") or "Brand Logo", width=120)
+            st.button("🗑️ Remove logo", key=f"{key_prefix}_rm_logo_btn", width="stretch", on_click=_cb_remove_logo,
+                      help="Takes the logo out so it is not put on the next clips.")
 
 
 def render_look_preview(source: str, at: float = 1.0) -> Path | None:
@@ -5172,9 +5174,9 @@ PRESET_DEFAULTS = {
     "sfw_censor": False,
     "sfw_extra_words": "",
     "cp_guest": "",
-    "cp_show": "The Apollo Show",
-    "cp_ig_handle": "@mumwhisperer",
-    "cp_x_handle": "@theapolloshowx",
+    "cp_show": "",
+    "cp_ig_handle": "",
+    "cp_x_handle": "",
 }
 PRESET_STATE_KEYS = list(PRESET_DEFAULTS.keys())
 STATE_FIELDS += PRESET_STATE_KEYS
@@ -5531,7 +5533,7 @@ def render_presets_studio(prefix: str = "ps") -> None:
         ss["wm_text_enabled"] = bool(st.checkbox("Add a text watermark to rendered clips",
                                                  value=bool(ss.get("wm_text_enabled")), key=f"{prefix}_wm_on"))
         ss["wm_text"] = st.text_input("Watermark text", value=str(ss.get("wm_text") or ""), key=f"{prefix}_wm_text",
-                                      placeholder="mumwhisperer", max_chars=40)
+                                      placeholder="your brand text", max_chars=40)
         ss["wm_text_strip_at"] = bool(st.checkbox("Remove any @ from the text (Instagram flags @ watermarks)",
                                                   value=bool(ss.get("wm_text_strip_at", True)), key=f"{prefix}_wm_at"))
         w1, w2 = st.columns(2)
@@ -5584,7 +5586,7 @@ def caption_banned_hits(text: str) -> list[str]:
 def fill_caption(tpl: str) -> str:
     ss = st.session_state
     guest = str(ss.get("cp_guest") or "").strip() or "[Guest Name]"
-    return (tpl.replace("{guest}", guest).replace("{show}", str(ss.get("cp_show") or "The Apollo Show"))
+    return (tpl.replace("{guest}", guest).replace("{show}", str(ss.get("cp_show") or "the show"))
                .replace("{ig}", str(ss.get("cp_ig_handle") or "")).replace("{x}", str(ss.get("cp_x_handle") or "")))
 
 
@@ -6435,7 +6437,7 @@ def render_caption_editor() -> None:
         st.rerun()
 
     st.markdown("**Quick fixes**")
-    qa, qb, qc = st.columns(3)
+    qa, qb, qc, qd = st.columns(4)
     with qa:
         if st.button("🧽 Remove hook", width="stretch", key=f"ce_q_hook_{kk}"):
             _run("", hook_secs_default, _auto_cues_for_clip if meta.get("subtitles_burned_en") else None, has_logo_file, has_vo_file, [idx])
@@ -6445,6 +6447,10 @@ def render_caption_editor() -> None:
     with qc:
         if st.button("🧼 Clean video (no hook, no subtitles)", width="stretch", key=f"ce_q_both_{kk}"):
             _run("", hook_secs_default, None, has_logo_file, has_vo_file, [idx])
+    with qd:
+        if st.button("🏷️❌ Remove logo", width="stretch", key=f"ce_q_logo_{kk}", disabled=not has_clean,
+                     help="Lifts the logo off this clip. Hook and subtitles stay."):
+            _run("__CURRENT__", hook_secs_default, _auto_cues_for_clip if meta.get("subtitles_burned_en") else None, False, has_vo_file, [idx])
 
     st.markdown("**Or set exactly what you want**")
     hc, sc = st.columns(2, gap="large")
@@ -6514,6 +6520,254 @@ def sync_auto_clip_count(source_key: str):
 
 init_state()
 persist_browser_workspace(st.session_state.get("workspace_key", ""))
+
+# ----------------------------- FRESH START: NEW JOB, RE-CLIP CLEAN, REMOVE LOGO -----------------
+# Nothing from the last job should decide the next one. These tools wipe exactly what belongs to a job
+# (videos, clips, used spots, brief, hooks, notes, voiceover, music, logo, watermark text, names).
+# Your look & style choices (fonts, colours, caption look) are kept on purpose.
+JOB_KEY_PREFIXES = (
+    "clip_srt_upload_", "clip_cap_kind_", "yt_area_", "ig_area_", "fb_area_", "x_area_", "capopt_", "ce_", "pro_",
+    "watch_", "ed_", "imp_clips_", "apply_clip_srt_", "drive_", "wf_video_up", "wf_brief_files", "wf_extract_brief_files",
+    "s6_voiceover_up", "s7_target", "s5_burn_target_sel", "qa_platform", "sec4_batch_caption_style",
+)
+CLIP_WIDGET_PREFIXES = (
+    "clip_srt_upload_", "clip_cap_kind_", "yt_area_", "ig_area_", "fb_area_", "x_area_", "capopt_", "ce_", "pro_",
+    "watch_", "apply_clip_srt_",
+)
+_JOB_UPLOADER_RE = re.compile(r"_(srt_up|music_up)$")
+_LOGO_UPLOADER_RE = re.compile(r"_logo_up$")
+_TEXT_WIDGET_RE = re.compile(r"^[a-z]+_(wm_on|wm_text|wm_at|guest|show|ig|xh|sfw_extra)$")
+_HOOK_WIDGET_RE = re.compile(r"^[a-z]+_(hook_custom|hook_sel)$")
+TEXT_STATE_KEYS = ("wm_text_enabled", "wm_text", "cp_guest", "cp_show", "cp_ig_handle", "cp_x_handle", "sfw_extra_words")
+
+
+def _job_defaults() -> dict:
+    return {
+        "project_name": "My campaign", "brief": "", "brief_analysis": None, "campaign_feedback": None,
+        "go_ahead_clips": False, "used_clip_windows": [], "offered_clip_windows": [], "mix_used_windows": {},
+        "mix_offered_windows": {}, "mix_signatures": [], "source_videos": [], "active_video_idx": 0,
+        "source_video": None, "video_name": None, "video_info": None, "broken_parts": [], "transcript": None,
+        "full_srt_path": None, "full_srt_name": None, "full_srt_cues": [], "auto_candidates": [], "clips": [],
+        "voiceover_audio_path": None, "voiceover_audio_name": None, "voiceover_script_text": "",
+        "caption_instructions": "", "custom_hook_fallback": "", "force_custom_hook": False,
+        "pending_hook_banner_scope": None, "drive_parts": [], "cap_opt_msgs": [],
+    }
+
+
+def _purge_widget_keys(prefixes=(), regexes=()) -> None:
+    ss = st.session_state
+    for k in list(ss.keys()):
+        ks = str(k)
+        if (prefixes and ks.startswith(tuple(prefixes))) or any(r.search(ks) for r in regexes):
+            try:
+                del ss[k]
+            except Exception:
+                pass
+
+
+def _reset_text_state() -> None:
+    ss = st.session_state
+    for k in TEXT_STATE_KEYS:
+        ss[k] = PRESET_DEFAULTS.get(k, "")
+    _purge_widget_keys(regexes=(_TEXT_WIDGET_RE,))
+
+
+def _cb_remove_logo() -> None:
+    """Take the logo out of the app so it is NOT put on the next clips."""
+    ss = st.session_state
+    old = ss.get("logo_path")
+    ss["logo_path"] = None
+    ss["logo_name"] = None
+    _purge_widget_keys(regexes=(_LOGO_UPLOADER_RE,))
+    ss.pop("ed_add_logo", None)
+    try:
+        if old and Path(old).exists():
+            Path(old).unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        save_workspace_state(checkpoint_label="logo_removed")
+    except Exception:
+        pass
+    ss["nj_msg"] = ("success", "Logo removed. New clips will not get a logo. Clips that already have one keep it until you use "
+                               "**Take logo off all clips** (or the clip editor).")
+
+
+def _cb_clear_text() -> None:
+    """Forget the watermark text and the show / guest / handle names."""
+    _reset_text_state()
+    try:
+        save_workspace_state(checkpoint_label="text_cleared")
+    except Exception:
+        pass
+    st.session_state["nj_msg"] = ("success", "Watermark text, show name, guest and handles cleared.")
+
+
+def _cb_reclip_fresh() -> None:
+    """Same video(s), brand-new round of clips: forget clips and the spots already used."""
+    ss = st.session_state
+    for cl in ss.get("clips") or []:
+        for k_f in ("path", "srt_path", "ass_path", "external_srt_path", "clean_path", "pro_orig_path"):
+            fp = cl.get(k_f)
+            if fp:
+                try:
+                    Path(fp).unlink(missing_ok=True)
+                except Exception:
+                    pass
+    ss["clips"] = []
+    slots = []
+    for s in ss.get("source_videos") or []:
+        s = dict(s)
+        s["used_clip_windows"], s["offered_clip_windows"], s["auto_candidates"] = [], [], []
+        slots.append(s)
+    ss["source_videos"] = slots
+    ss["mix_used_windows"], ss["mix_offered_windows"], ss["mix_signatures"] = {}, {}, []
+    ss["go_ahead_clips"] = False
+    ss["pending_hook_banner_scope"] = None
+    sync_active_video_to_legacy_keys()
+    _purge_widget_keys(prefixes=CLIP_WIDGET_PREFIXES)
+    try:
+        save_workspace_state(checkpoint_label="reclip_fresh")
+    except Exception:
+        pass
+    ss["nj_msg"] = ("success", "Fresh start on the same video(s): old clips and 'already used' spots are gone. Extract again.")
+
+
+def _cb_new_job() -> None:
+    """Start a completely new job. The old job stays in Saved Work unless 'delete old files' is ticked."""
+    ss = st.session_state
+    keep_logo, keep_text = bool(ss.get("nj_keep_logo")), bool(ss.get("nj_keep_text"))
+    keep_music, delete_old = bool(ss.get("nj_keep_music")), bool(ss.get("nj_delete_old"))
+    old_key = ss.get("workspace_key")
+    had_work = bool(ss.get("source_videos") or ss.get("clips") or str(ss.get("brief") or "").strip())
+    if had_work and not delete_old:
+        try:
+            sync_legacy_keys_to_active_video()
+            save_workspace_state(checkpoint_label="finished_job")
+        except Exception:
+            pass
+    for k, v in _job_defaults().items():
+        ss[k] = v
+    if not keep_logo:
+        ss["logo_path"], ss["logo_name"], ss["brand_name"] = None, None, ""
+        _purge_widget_keys(regexes=(_LOGO_UPLOADER_RE,))
+    if not keep_text:
+        _reset_text_state()
+    if not keep_music:
+        ss["music_path"], ss["music_name"] = None, None
+    _purge_widget_keys(prefixes=JOB_KEY_PREFIXES, regexes=(_JOB_UPLOADER_RE, _HOOK_WIDGET_RE))
+    new_key = "session_" + uuid.uuid4().hex[:12]
+    ss["workspace_key"] = new_key
+    workspace_dir(new_key)
+    ss["last_saved_at"] = None
+    ss["_autosave_sig"] = None
+    ss["workspace_loaded_once"] = True
+    try:
+        st.query_params["ws"] = new_key
+    except Exception:
+        pass
+    if delete_old and old_key and old_key != new_key:
+        try:
+            shutil.rmtree(workspace_dir(old_key), ignore_errors=True)
+        except Exception:
+            pass
+    ss["nav_page_radio"] = "Campaign & Auto-Clipper"
+    ss["nj_msg"] = ("success", "New job ready. Nothing from the last job is carried over."
+                               + (" The old job was deleted." if delete_old else " The old job is saved under Saved Work."))
+
+
+def remove_logo_from_clip(cl: dict) -> tuple[dict, str]:
+    """Rebuild a clip from its clean copy without the logo (hook and subtitles stay)."""
+    clean = cl.get("clean_path")
+    if not (clean and Path(clean).exists()):
+        return cl, "No clean copy for this clip, so the logo can't be lifted off. Render it again with no logo."
+    meta = cl.get("meta") or {}
+    try:
+        info = probe_video(clean)
+        dur, w, h = float(info.get("duration") or 10.0), int(info.get("width") or 720), int(info.get("height") or 1280)
+    except Exception as exc:
+        return cl, f"Could not read the clean copy: {exc}"
+    cues = None
+    if meta.get("subtitles_burned_en"):
+        try:
+            cues = _auto_cues_for_clip(cl, dur, w, h)
+        except Exception:
+            cues = None
+    vo = st.session_state.get("voiceover_audio_path")
+    rec, msg = compose_clip_from_base(cl, str(meta.get("hook") or ""), 8.0, cues, False,
+                                      bool(vo and Path(vo).exists()))
+    if rec is not cl:
+        m = dict(rec.get("meta") or {})
+        m["logo_applied_post_render"] = False
+        m["logo_applied"] = False
+        rec["meta"] = m
+    return rec, msg
+
+
+def render_new_job_panel() -> None:
+    ss = st.session_state
+    msg = ss.pop("nj_msg", None)
+    if msg:
+        (st.success if msg[0] == "success" else st.warning)(msg[1])
+    has_work = bool(ss.get("source_videos") or ss.get("clips"))
+    leftover = bool(ss.get("clips") and not ss.get("source_videos"))
+    with st.expander("🆕 Start fresh · re-clip clean · remove logo & watermark text", expanded=leftover):
+        if leftover:
+            st.info("There are clips here from an earlier job but no source video. Start a new job to clear them.")
+        st.markdown("**🆕 Start a brand-new job**")
+        st.caption("Clears the videos, clips, used spots, brief, hooks, notes, voiceover, music, logo, watermark text and names, "
+                   "so nothing from the last job decides the next one. Your look & style settings stay. "
+                   "The old job is saved under **Saved Work** unless you tick delete.")
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            st.checkbox("Keep my logo", key="nj_keep_logo")
+        with k2:
+            st.checkbox("Keep watermark text & names", key="nj_keep_text")
+        with k3:
+            st.checkbox("Keep my music track", key="nj_keep_music")
+        with k4:
+            st.checkbox("Delete the old job's files", key="nj_delete_old")
+        st.button("🆕 Start new job", type="primary", key="nj_new_job_btn", on_click=_cb_new_job, width="stretch")
+
+        st.divider()
+        st.markdown("**🔄 Re-clip the same video(s) from scratch**")
+        st.caption("Keeps your video(s) but throws away the clips and the 'already used' spots, so this round is not affected by the last one.")
+        st.button("🔄 Re-clip fresh", key="nj_reclip_btn", on_click=_cb_reclip_fresh, disabled=not has_work, width="stretch")
+
+        st.divider()
+        st.markdown("**🏷️ Logo & watermark text**")
+        logo_ok = bool(ss.get("logo_path") and Path(ss["logo_path"]).exists())
+        wm_now = _wm_clean_text() if ss.get("wm_text_enabled") else ""
+        st.caption(f"Logo: **{ss.get('logo_name') or ('on' if logo_ok else 'none')}** · Watermark text: **{wm_now or 'none'}** · "
+                   f"Show: **{ss.get('cp_show') or 'none'}** · IG: **{ss.get('cp_ig_handle') or 'none'}** · X: **{ss.get('cp_x_handle') or 'none'}**")
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            st.button("🗑️ Remove logo", key="nj_rm_logo_btn", on_click=_cb_remove_logo, disabled=not logo_ok, width="stretch")
+        with r2:
+            st.button("🧽 Clear watermark text & names", key="nj_clear_text_btn", on_click=_cb_clear_text, width="stretch")
+        with r3:
+            clips = ss.get("clips") or []
+            if st.button("🏷️❌ Take logo off all clips", key="nj_unlogo_all_btn", disabled=not clips, width="stretch"):
+                done, skipped = 0, 0
+                with st.spinner("Lifting the logo off your clips..."):
+                    for i, cl in enumerate(list(ss["clips"])):
+                        rec, _m = remove_logo_from_clip(cl)
+                        if rec is cl:
+                            skipped += 1
+                        else:
+                            ss["clips"][i] = rec
+                            done += 1
+                try:
+                    save_workspace_state(checkpoint_label="logo_lifted_all")
+                except Exception:
+                    pass
+                _purge_widget_keys(prefixes=CLIP_WIDGET_PREFIXES)
+                ss["nj_msg"] = ("success" if done else "warning",
+                                f"Logo taken off {done} clip(s)." + (f" {skipped} had no clean copy (render those again)." if skipped else ""))
+                st.rerun()
+        st.caption("Taking the logo off rebuilds the clip from its clean copy: hook and subtitles stay, "
+                   "but music or a text watermark added afterwards must be added again.")
+
 
 # ----------------------------- GOOGLE DRIVE IMPORT: LINK -> VIDEO (auto-shrink big files) --------
 # Paste a Google Drive share link ("Anyone with the link"). The app downloads the video.
@@ -7512,6 +7766,8 @@ if 0 <= avail_mb_now < 300:
     st.warning(f"Low temp disk space: **{avail_mb_now:.0f} MB free**. Clear old clips or checkpoints before rendering large videos.")
 
 slots_now: list[dict] = list(st.session_state.get("source_videos") or [])
+
+render_new_job_panel()
 
 with st.sidebar:
     st.title("STUDIO")
