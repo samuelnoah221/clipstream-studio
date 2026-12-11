@@ -6787,6 +6787,454 @@ def render_pro_editor() -> None:
         st.rerun()
 
 
+# ----------------------------- POST-EXTRACTION SOUND + SOCIAL-READY DOWNLOAD ------------
+# 1) Mute / unmute a finished clip at any time (video is copied, so it is fast and loses no quality).
+# 2) A download area that sits ABOVE the heavy preview player and never triggers a page rerun,
+#    so you can download straight away without waiting for the player to load.
+# 3) Every download is checked (and fixed if needed) so it plays and uploads on Android, iPhone/iPad,
+#    Windows and Mac, and is accepted by TikTok, Instagram, YouTube, Facebook, X and WhatsApp.
+SOCIAL_AUDIO_RATES = {44100, 48000}
+SOCIAL_OK_PROFILES = {"baseline", "constrained baseline", "main", "high"}
+SOCIAL_LAZY_ABOVE_MB = 250  # bigger files are read only when the download is clicked
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _probe_cached(path: str, mtime: float, size: int) -> dict:
+    try:
+        return probe_video(path)
+    except Exception:
+        return {"duration": 0.0, "has_audio": True, "width": 0, "height": 0}
+
+
+def _mp4_moov_first(path: str) -> bool:
+    """True when the MP4 index ('moov') is at the front, so phones and social apps can start reading at once."""
+    try:
+        total = os.path.getsize(path)
+        pos = 0
+        with open(path, "rb") as fh:
+            for _ in range(64):
+                fh.seek(pos)
+                head = fh.read(16)
+                if len(head) < 8:
+                    return False
+                size = int.from_bytes(head[:4], "big")
+                kind = head[4:8]
+                if size == 1 and len(head) >= 16:
+                    size = int.from_bytes(head[8:16], "big")
+                elif size == 0:
+                    size = total - pos
+                if kind == b"moov":
+                    return True
+                if kind == b"mdat":
+                    return False
+                if size < 8:
+                    return False
+                pos += size
+                if pos >= total:
+                    return False
+    except Exception:
+        return False
+    return False
+
+
+def _fps_value(raw: str) -> float:
+    try:
+        a, _, b = str(raw).partition("/")
+        return float(a) / float(b) if b and float(b) else float(a)
+    except Exception:
+        return 0.0
+
+
+def _social_report(path: str) -> tuple[bool, list[str]]:
+    """(is_compatible, problems). Compatible = H.264 + yuv420p + AAC in an MP4 with the index up front."""
+    problems: list[str] = []
+    try:
+        p = run_cmd([
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,sample_rate,channels",
+            "-of", "json", path,
+        ], timeout=60)
+        streams = json.loads(p.stdout or "{}").get("streams", [])
+    except Exception:
+        return False, ["Could not read the file"]
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v:
+        return False, ["No video found"]
+    if str(v.get("codec_name")) != "h264":
+        problems.append(f"video is {v.get('codec_name')}, not H.264")
+    if str(v.get("pix_fmt")) != "yuv420p":
+        problems.append(f"colour format is {v.get('pix_fmt')}, not yuv420p")
+    if str(v.get("profile", "")).lower() not in SOCIAL_OK_PROFILES:
+        problems.append(f"H.264 profile '{v.get('profile')}' is not phone-safe")
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    if w % 2 or h % 2:
+        problems.append("width or height is an odd number")
+    fps = _fps_value(v.get("r_frame_rate", "0"))
+    if fps <= 0 or fps > 60.5:
+        problems.append("frame rate is outside 1–60 fps")
+    if a is None:
+        problems.append("no audio track (silent track will be added)")
+    else:
+        if str(a.get("codec_name")) != "aac":
+            problems.append(f"audio is {a.get('codec_name')}, not AAC")
+        if int(a.get("sample_rate") or 0) not in SOCIAL_AUDIO_RATES:
+            problems.append("audio sample rate is unusual")
+        if int(a.get("channels") or 2) > 2:
+            problems.append("more than 2 audio channels")
+    if Path(path).suffix.lower() != ".mp4":
+        problems.append("file is not an .mp4")
+    elif not _mp4_moov_first(path):
+        problems.append("MP4 is not set for fast start")
+    return (not problems), problems
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _social_report_cached(path: str, mtime: float, size: int) -> tuple[bool, list[str]]:
+    return _social_report(path)
+
+
+def make_social_ready(src: str, out_path: Path) -> tuple[bool, str]:
+    """Re-encode into the format every phone, computer and social app accepts."""
+    if not ffmpeg_ready():
+        return False, "FFmpeg is not available."
+    info = _probe_cached(src, Path(src).stat().st_mtime, Path(src).stat().st_size)
+    dur = max(0.5, float(info.get("duration") or 1.0))
+    w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+    fps = _fps_value(str(info.get("fps") or "0"))
+    vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+    cmd = ["ffmpeg", "-y", "-i", src]
+    if not info.get("has_audio", True):
+        cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+    cmd += ["-vf", vf, "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    if max(w, h) <= 1920:
+        cmd += ["-level:v", "4.2"]
+    if fps <= 0 or fps > 60.5:
+        cmd += ["-r", "30"]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out_path)]
+    try:
+        res = run_cmd(cmd, timeout=1800)
+    except Exception as exc:
+        out_path.unlink(missing_ok=True)
+        return False, str(exc)
+    if res.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        out_path.unlink(missing_ok=True)
+        return False, (res.stderr or "Conversion failed.")[-600:]
+    return True, "Ready"
+
+
+def social_ready_path(cl: dict) -> Path | None:
+    """The social-ready copy of this clip if one is already made and still matches the clip file."""
+    src = cl.get("path") or ""
+    rec = cl.get("social") or {}
+    if not src or not Path(src).exists() or rec.get("src") != src:
+        return None
+    try:
+        stt = Path(src).stat()
+        if abs(float(rec.get("mtime", 0)) - stt.st_mtime) > 0.01 or int(rec.get("size", -1)) != stt.st_size:
+            return None
+    except Exception:
+        return None
+    out = Path(rec.get("path") or "")
+    return out if out.exists() and out.stat().st_size > 0 else None
+
+
+def clip_download_path(cl: dict) -> str:
+    """Best file to hand out: the clip itself if it is already compatible, else its social-ready copy."""
+    src = cl.get("path") or ""
+    if not src or not Path(src).exists():
+        return src
+    stt = Path(src).stat()
+    ok, _ = _social_report_cached(src, stt.st_mtime, stt.st_size)
+    if ok:
+        return src
+    alt = social_ready_path(cl)
+    return str(alt) if alt else src
+
+
+def prepare_social_copy(cl: dict) -> tuple[dict, str]:
+    src = cl.get("path") or ""
+    if not src or not Path(src).exists():
+        return cl, "Clip file not found."
+    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    out = ws_dir / f"{safe_name(Path(src).stem)}_social_{uuid.uuid4().hex[:6]}.mp4"
+    ok, msg = make_social_ready(src, out)
+    if not ok:
+        return cl, msg
+    stt = Path(src).stat()
+    upd = dict(cl)
+    upd["social"] = {"src": src, "mtime": stt.st_mtime, "size": stt.st_size, "path": str(out)}
+    return upd, "Ready"
+
+
+def _safe_download_button(label: str, path: str, file_name: str, mime: str, key: str, **kw):
+    """Download button that never reruns the page (so the preview player does not reload after a click).
+    Falls back to simpler forms on older Streamlit versions."""
+    p = Path(path)
+    big = p.exists() and p.stat().st_size > SOCIAL_LAZY_ABOVE_MB * 1048576
+    forms = (["lazy"] if big else []) + ["ignore", "plain"]
+    data_cache: dict = {}
+
+    def _bytes() -> bytes:
+        if "b" not in data_cache:
+            data_cache["b"] = p.read_bytes() if p.exists() else b""
+        return data_cache["b"]
+
+    last_exc: Exception | None = None
+    for i, form in enumerate(forms):
+        try:
+            if form == "lazy":
+                return st.download_button(label, data=lambda: p.read_bytes(), file_name=file_name, mime=mime,
+                                          key=key, on_click="ignore", **kw)
+            if form == "ignore":
+                return st.download_button(label, data=_bytes(), file_name=file_name, mime=mime,
+                                          key=key, on_click="ignore", **kw)
+            return st.download_button(label, data=_bytes(), file_name=file_name, mime=mime, key=key, **kw)
+        except Exception as exc:  # older Streamlit: fall through to the next, simpler form
+            last_exc = exc
+    if last_exc:
+        raise last_exc
+
+
+def _clip_download_name(cl: dict, idx: int) -> str:
+    base = safe_name(str(st.session_state.get("project_name") or "clip"))
+    return f"{base}_clip_{idx + 1}.mp4"
+
+
+# ---------- sound: mute / unmute after extraction ----------
+def clip_sound_state(cl: dict) -> str:
+    """'on' | 'muted' (can be switched back on) | 'muted_locked' (muted earlier, no backup) | 'none' (no sound at all)."""
+    meta = cl.get("meta") or {}
+    backup = cl.get("sound_backup") or ""
+    if meta.get("muted_post") and backup and Path(backup).exists():
+        return "muted"
+    if meta.get("muted"):
+        return "muted_locked"
+    p = cl.get("path") or ""
+    if p and Path(p).exists():
+        stt = Path(p).stat()
+        if not _probe_cached(p, stt.st_mtime, stt.st_size).get("has_audio", True):
+            return "none"
+    return "on"
+
+
+def mute_clip_audio(cl: dict) -> tuple[dict, str]:
+    """Silence a finished clip. The video is copied (instant, no quality loss); the old sound is kept so it can be restored."""
+    src = cl.get("path") or ""
+    if not src or not Path(src).exists():
+        return cl, "Clip file not found."
+    if not ffmpeg_ready():
+        return cl, "FFmpeg is not available."
+    stt = Path(src).stat()
+    info = _probe_cached(src, stt.st_mtime, stt.st_size)
+    dur = max(0.5, float(info.get("duration") or 1.0))
+    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    tag = uuid.uuid4().hex[:6]
+    stem = safe_name(Path(src).stem)
+    backup = ""
+    if info.get("has_audio", True):
+        b_path = ws_dir / f"{stem}_sound_{tag}.m4a"
+        r0 = run_cmd(["ffmpeg", "-y", "-i", src, "-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", str(b_path)], timeout=600)
+        if r0.returncode == 0 and b_path.exists() and b_path.stat().st_size > 0:
+            backup = str(b_path)
+        else:
+            b_path.unlink(missing_ok=True)
+    out = ws_dir / f"{stem}_muted_{tag}.mp4"
+    cmd = ["ffmpeg", "-y", "-i", src, "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+           "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "32k", "-shortest",
+           "-movflags", "+faststart", str(out)]
+    res = run_cmd(cmd, timeout=600)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        return cl, (res.stderr or "Could not mute this clip.")[-500:]
+    upd = dict(cl)
+    meta = dict(cl.get("meta") or {})
+    meta["muted"] = True
+    meta["muted_post"] = True
+    upd["meta"] = meta
+    upd["path"] = str(out)
+    if backup:
+        upd["sound_backup"] = backup
+    return upd, "Muted. The clip is now silent on every platform." + ("" if backup else " (The old sound could not be kept, so it cannot be switched back on.)")
+
+
+def unmute_clip_audio(cl: dict) -> tuple[dict, str]:
+    """Put the clip's original sound back (works while the clip length is unchanged)."""
+    src = cl.get("path") or ""
+    backup = cl.get("sound_backup") or ""
+    if not src or not Path(src).exists():
+        return cl, "Clip file not found."
+    if not backup or not Path(backup).exists():
+        return cl, "The original sound is no longer stored for this clip."
+    stt = Path(src).stat()
+    vdur = float(_probe_cached(src, stt.st_mtime, stt.st_size).get("duration") or 0.0)
+    bst = Path(backup).stat()
+    adur = float(_probe_cached(backup, bst.st_mtime, bst.st_size).get("duration") or 0.0)
+    if vdur and adur and abs(vdur - adur) > 0.4:
+        return cl, (f"The clip was trimmed or sped up after muting ({vdur:.1f}s now vs {adur:.1f}s of sound), "
+                    "so the old sound would be out of sync. Use Revert in the Pro Editor or re-extract.")
+    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
+    out = ws_dir / f"{safe_name(Path(src).stem)}_sound_on_{uuid.uuid4().hex[:6]}.mp4"
+    cmd = ["ffmpeg", "-y", "-i", src, "-i", backup, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+           "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", str(out)]
+    res = run_cmd(cmd, timeout=600)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        return cl, (res.stderr or "Could not restore the sound.")[-500:]
+    upd = dict(cl)
+    meta = dict(cl.get("meta") or {})
+    meta["muted"] = False
+    meta.pop("muted_post", None)
+    upd["meta"] = meta
+    upd["path"] = str(out)
+    upd.pop("sound_backup", None)
+    return upd, "Sound is back on."
+
+
+def _cb_sound_change(idx: int, mute: bool, apply_all: bool) -> None:
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    targets = list(range(len(clips))) if apply_all else [idx]
+    notes: list[str] = []
+    for t in targets:
+        if not (0 <= t < len(clips)):
+            continue
+        state = clip_sound_state(clips[t])
+        if mute and state in ("muted", "muted_locked", "none"):
+            continue
+        if not mute and state != "muted":
+            continue
+        rec, msg = (mute_clip_audio if mute else unmute_clip_audio)(clips[t])
+        clips[t] = rec
+        notes.append(f"Clip {t + 1}: {msg}")
+    ss["sound_note"] = " · ".join(notes) or "Nothing to change."
+    try:
+        save_workspace_state(checkpoint_label="post_mute" if mute else "post_unmute")
+    except Exception:
+        pass
+
+
+def render_clip_sound_controls(idx: int, key_prefix: str) -> None:
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    if not (0 <= idx < len(clips)):
+        return
+    cl = clips[idx]
+    if not (cl.get("path") and Path(cl["path"]).exists()):
+        return
+    state = clip_sound_state(cl)
+    c1, c2 = st.columns([1.3, 1.0])
+    with c1:
+        if state == "on":
+            st.markdown("🔊 **Sound is on** in this clip.")
+        elif state == "muted":
+            st.markdown("🔇 **This clip is muted.** You can switch the sound back on.")
+        elif state == "muted_locked":
+            st.markdown("🔇 **This clip was muted when it was made**, so the original sound was not kept.")
+        else:
+            st.markdown("🔇 This clip has no sound track.")
+    with c2:
+        apply_all = bool(len(clips) > 1 and st.checkbox("All clips", key=f"{key_prefix}_snd_all_{idx}",
+                                                          help="Apply the change to every extracted clip."))
+        if state == "on":
+            st.button("🔇 Mute this clip", key=f"{key_prefix}_mute_{idx}", width="stretch",
+                      on_click=_cb_sound_change, args=(idx, True, apply_all),
+                      help="Silences the finished clip. Fast, no quality loss, and you can undo it.")
+        elif state == "muted":
+            st.button("🔊 Turn sound back on", key=f"{key_prefix}_unmute_{idx}", width="stretch",
+                      on_click=_cb_sound_change, args=(idx, False, apply_all))
+        elif state == "muted_locked" and len(clips) > 1:
+            st.button("🔇 Mute the other clips", key=f"{key_prefix}_mute_rest_{idx}", width="stretch",
+                      on_click=_cb_sound_change, args=(idx, True, True))
+    note = ss.pop("sound_note", "")
+    if note:
+        st.success(note)
+
+
+# ---------- download center ----------
+def _cb_prepare_social(idx: int, all_clips: bool) -> None:
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    targets = list(range(len(clips))) if all_clips else [idx]
+    done, failed = 0, []
+    for t in targets:
+        if not (0 <= t < len(clips)) or not (clips[t].get("path") and Path(clips[t]["path"]).exists()):
+            continue
+        stt = Path(clips[t]["path"]).stat()
+        ok, _ = _social_report_cached(clips[t]["path"], stt.st_mtime, stt.st_size)
+        if ok or social_ready_path(clips[t]):
+            continue
+        rec, msg = prepare_social_copy(clips[t])
+        if msg == "Ready":
+            clips[t] = rec
+            done += 1
+        else:
+            failed.append(f"Clip {t + 1}: {msg}")
+    ss["social_note"] = (f"Made {done} clip(s) ready for social media." if done else "Nothing needed converting.") + \
+        ((" Problems: " + " | ".join(failed)) if failed else "")
+    try:
+        save_workspace_state(checkpoint_label="social_ready")
+    except Exception:
+        pass
+
+
+def render_download_center(idx: int, key_prefix: str) -> None:
+    """Download area. Put it ABOVE any video player so it shows up first and never waits for the player."""
+    ss = st.session_state
+    clips = ss.get("clips") or []
+    if not (0 <= idx < len(clips)):
+        return
+    cl = clips[idx]
+    path = cl.get("path") or ""
+    if not path or not Path(path).exists():
+        return
+    with st.container(border=True):
+        st.markdown("#### ⬇ Download this clip")
+        stt = Path(path).stat()
+        ok, problems = _social_report_cached(path, stt.st_mtime, stt.st_size)
+        alt = None if ok else social_ready_path(cl)
+        file_path = path if ok else (str(alt) if alt else "")
+        if ok or alt:
+            st.caption("✅ Works on Android, iPhone/iPad, Windows and Mac, and uploads straight to TikTok, Instagram, "
+                       "YouTube, Facebook, X and WhatsApp (MP4 · H.264 · AAC).")
+        else:
+            st.caption("⚠ This file needs one quick conversion first so every phone and app accepts it: "
+                       + "; ".join(problems[:3]) + ".")
+        d1, d2, d3 = st.columns([1.5, 1.0, 1.0])
+        with d1:
+            if file_path:
+                mb = Path(file_path).stat().st_size / 1048576.0
+                _safe_download_button(f"⬇ Download MP4 ({mb:.1f} MB)", file_path, _clip_download_name(cl, idx),
+                                      "video/mp4", f"{key_prefix}_dl_{idx}", type="primary", width="stretch")
+            else:
+                multi = len([c for c in clips if c.get("path")]) > 1
+                all_c = bool(multi and st.checkbox("Convert all clips", key=f"{key_prefix}_prep_all_{idx}"))
+                st.button("⚙ Get it ready to download", key=f"{key_prefix}_prep_{idx}", type="primary", width="stretch",
+                          on_click=_cb_prepare_social, args=(idx, all_c),
+                          help="Re-encodes once (about as long as the clip) into the format all platforms accept.")
+        with d2:
+            srt_bytes = None
+            if cl.get("srt_path") and Path(cl["srt_path"]).exists():
+                srt_bytes = Path(cl["srt_path"]).read_bytes()
+            if srt_bytes:
+                try:
+                    st.download_button("📄 Captions (.SRT)", srt_bytes, file_name=f"{_clip_download_name(cl, idx)[:-4]}.srt",
+                                       mime="application/x-subrip", key=f"{key_prefix}_dlsrt_{idx}", width="stretch",
+                                       on_click="ignore")
+                except Exception:
+                    st.download_button("📄 Captions (.SRT)", srt_bytes, file_name=f"{_clip_download_name(cl, idx)[:-4]}.srt",
+                                       mime="application/x-subrip", key=f"{key_prefix}_dlsrt2_{idx}", width="stretch")
+        with d3:
+            if ok or alt:
+                st.caption("Tip: on iPhone, tap Download then **Save to Files / Photos**. On Android it lands in Downloads.")
+        note = ss.pop("social_note", "")
+        if note:
+            st.info(note)
+
+
 # ----------------------------- NAVIGATION, LANDING & POLISH ------------
 NAV_PAGES = [
     "Campaign & Auto-Clipper",
@@ -8446,7 +8894,17 @@ def render_watch_theatre() -> None:
         st.button("Next ▶", width="stretch", key="watch_next", disabled=pos_in_valid >= len(valid) - 1,
                   on_click=_cb_pick_watch_clip, args=(valid[min(len(valid) - 1, pos_in_valid + 1)],))
 
-    cues, cue_src, burned = render_caption_player(cl)
+    # download + sound come FIRST, so they appear (and work) before the heavy player loads
+    render_download_center(idx, "watch")
+    with st.container(border=True):
+        render_clip_sound_controls(idx, "watch")
+    show_player = st.toggle("▶ Show preview player", value=True, key="watch_show_player",
+                            help="Switch off for an instant page when you only want to download or change the sound.")
+    if show_player:
+        cues, cue_src, burned = render_caption_player(cl)
+    else:
+        cues, cue_src = clip_viewer_cues(cl)
+        burned = bool((cl.get("meta") or {}).get("subtitles_burned_en"))
 
     # status line + actions
     if burned:
@@ -8468,11 +8926,7 @@ def render_watch_theatre() -> None:
         pills.append("Edited: " + ", ".join(meta["pro_edits"])[:40])
     st.markdown("".join(f'<span class="pill">{html.escape(p)}</span>' for p in pills if p), unsafe_allow_html=True)
 
-    a1, a2, a3, a4 = st.columns(4)
-    with a1:
-        with open(cl["path"], "rb") as fh:
-            st.download_button("⬇ Download MP4", fh, file_name=Path(cl["path"]).name, mime="video/mp4",
-                               key=f"watch_dl_mp4_{idx}", width="stretch")
+    a2, a3, a4 = st.columns(3)
     with a2:
         srt_bytes = None
         if cl.get("srt_path") and Path(cl["srt_path"]).exists():
@@ -9791,7 +10245,7 @@ if page == "Videos Extracted":
                 short_zip_items = []
                 for i, cl in enumerate(st.session_state.clips):
                     if Path(cl["path"]).exists():
-                        short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.mp4", cl["path"]))
+                        short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.mp4", clip_download_path(cl)))
                     if cl.get("srt_path") and Path(cl["srt_path"]).exists():
                         short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.srt", cl["srt_path"]))
                 if short_zip_items:
@@ -9866,28 +10320,8 @@ if page == "Videos Extracted":
                                         st.success(f"Loaded {len(clip_srt_cues)} cues for this clip.")
                                     except Exception as exc:
                                         st.error(f"Could not load clip SRT: {exc}")
-                            dl_c1, dl_c2 = st.columns(2)
-                            with dl_c1:
-                                with open(cl["path"], "rb") as fh:
-                                    st.download_button(
-                                        f"⬇ Download Clip {idx+1} (.MP4)",
-                                        fh,
-                                        file_name=Path(cl["path"]).name,
-                                        mime="video/mp4",
-                                        key=f"wf_dl_clip_{idx}",
-                                        width="stretch",
-                                    )
-                            with dl_c2:
-                                if cl.get("srt_path") and Path(cl["srt_path"]).exists():
-                                    with open(cl["srt_path"], "rb") as sf:
-                                        st.download_button(
-                                            f"📄 Subtitles {idx+1} (.SRT)",
-                                            sf,
-                                            file_name=Path(cl["srt_path"]).name,
-                                            mime="application/x-subrip",
-                                            key=f"wf_dl_srt_{idx}",
-                                            width="stretch",
-                                        )
+                            render_clip_sound_controls(idx, "edit")
+                            render_download_center(idx, "edit")
                     with c_cap:
                         st.markdown(f"**Clip {idx+1} Captions** · Current kind: `{cl.get('caption_style', 'Hook / Viral')}`")
                         k_col, b_col = st.columns([1.2, 1.3])
@@ -10023,6 +10457,7 @@ if page == "Videos Extracted":
         # Stage 6: Audio & Voiceover
         st.divider()
         st.subheader("Stage 6 · Mute Video Override & Voiceover Inside")
+        st.caption("Already extracted a clip? You can mute it, or turn its sound back on, any time from **Videos Extracted**.")
         s6_c1, s6_c2 = st.columns([1.0, 1.4])
         with s6_c1:
             st.checkbox("Mute original video audio", key="mute_original_audio")
