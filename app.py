@@ -696,6 +696,9 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = st.session_state.get(k, SRC_HOOK_DEFAULTS[k])
     for k in OPT_KEYS:
         payload[k] = bool(st.session_state.get(k, OPT_DEFAULTS[k]))
+    for k in CR_KEYS:
+        _v = st.session_state.get(k, CR_DEFAULTS[k])
+        payload[k] = list(_v) if isinstance(_v, list) else _v
     return payload
 
 
@@ -755,6 +758,12 @@ def apply_state_payload(data: dict) -> bool:
     for field in STATE_FIELDS:
         if field in data and data[field] is not None:
             st.session_state[field] = data[field]
+    # campaign rules belong to the job that saved them: a job saved without rules loads with none
+    for _k, _v in CR_DEFAULTS.items():
+        if data.get(_k) is None:
+            st.session_state[_k] = list(_v) if isinstance(_v, list) else _v
+    for _k in [k for k in list(st.session_state.keys()) if str(k).startswith("cr_w_") or str(k).startswith("cr_chk_")]:
+        st.session_state.pop(_k, None)
 
     if st.session_state.get("vertical_fit_mode") not in FIT_MODES:
         st.session_state["vertical_fit_mode"] = SMART_FIT
@@ -2758,9 +2767,14 @@ def normalize_english_subtitle_text(text: str, ascii_only: bool = False) -> str:
     if ascii_only:
         cleaned = str(text or "").replace("\u2014", " - ").replace("\u2013", " - ")
         cleaned = cleaned.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+        import unicodedata as _ud
+        cleaned = _ud.normalize("NFKD", cleaned)
+        cleaned = "".join(ch for ch in cleaned if not _ud.combining(ch))
+        cleaned = cleaned.replace("\u00bf", "").replace("\u00a1", "")
         cleaned = re.sub(r"[^\x20-\x7E]", " ", cleaned)
     else:
-        cleaned = re.sub(r"[^\x20-\x7E\u2014\u2013\u2018\u2019\u201c\u201d]", " ", str(text or ""))
+        # keep accented Latin letters and Spanish/other punctuation (needed for non-English campaign rules)
+        cleaned = re.sub(r"[^\x20-\x7E\u00A1\u00BF\u00C0-\u024F\u2014\u2013\u2018\u2019\u201c\u201d]", " ", str(text or ""))
         cleaned = cleaned.replace("\u2014", " — ").replace("\u2013", " - ")
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -4208,6 +4222,489 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
     return cands
 
 
+# ----------------------------- CAMPAIGN RULES: READ A BRIEF'S RULES AND APPLY THEM AS EFFECTS -----------------
+# Paste any campaign "rules to keep eligible" text. ClipStream reads it (generic, no brand is built in) and can:
+#   - mute the original sound / use ONLY the supplied track (hook audible)
+#   - put hook, subtitles and social captions in the required language
+#   - add the required hashtags to every caption
+#   - keep clips at least / at most N seconds
+#   - show a post-time checklist (visible likes, no reposting ...) in the pre-upload QA
+# Everything here belongs to ONE job: Start New Job (and Re-clip Fresh, by default) wipes it all again.
+CR_DEFAULTS = {
+    "cr_active": False, "cr_mute": False, "cr_supplied_only": False, "cr_lang": "English (no change)",
+    "cr_tags": "", "cr_min_s": 0.0, "cr_max_s": 0.0, "cr_hook_start": 0.0, "cr_checklist": [],
+    "cr_checked": [], "cr_audio_url": "", "cr_paste": "", "cr_msgs": [],
+}
+CR_KEYS = list(CR_DEFAULTS.keys())
+STATE_FIELDS += CR_KEYS
+# language -> (ISO code). Latin-script languages only: the burned-in fonts cannot draw other scripts.
+CR_LANGS = {
+    "Spanish": "es", "French": "fr", "Portuguese": "pt", "German": "de", "Italian": "it", "Dutch": "nl",
+    "Indonesian": "id", "Turkish": "tr", "Polish": "pl", "Swahili": "sw", "Romanian": "ro",
+}
+CR_LANG_OFF = "English (no change)"
+CR_LANG_CHOICES = [CR_LANG_OFF] + list(CR_LANGS.keys())
+CR_MUSIC_PREFIXES = ("mus", "s7", "s3", "man")
+
+
+def cr_fresh_values() -> dict:
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in CR_DEFAULTS.items()}
+
+
+def parse_campaign_rules(text: str) -> dict:
+    """Generic reader: pulls the common rule types out of a pasted brief. Nothing is invented."""
+    t = str(text or "")
+    low = t.lower()
+    res = cr_fresh_values()
+    res.pop("cr_paste", None)
+    res.pop("cr_msgs", None)
+    res["cr_active"] = False
+    # audio
+    if re.search(r"\b(mute|muted|silence|remove|replace|no)\b[^.\n]{0,60}\b(original|game|source|video|dialogue|existing)\b[^.\n]{0,30}\b(audio|sound|dialogue|voice|music)\b", low) \
+            or re.search(r"\b(original|game)\s+(audio|sound|dialogue)\b[^.\n]{0,40}\b(muted|removed|silenced)\b", low):
+        res["cr_mute"] = True
+    if re.search(r"\b(only|solely|exclusively)\b[^.\n]{0,40}\b(supplied|provided|official|given|campaign|designated)\b[^.\n]{0,25}\b(audio|sound|music|track|song)\b", low) \
+            or re.search(r"\b(supplied|provided|official|campaign)\s+(audio|sound|music|track)\b[^.\n]{0,25}\bonly\b", low):
+        res["cr_supplied_only"] = True
+        res["cr_mute"] = True
+    m = re.search(r"https?://[^\s)\]>`'\"]*(?:/audio/|/music/|/sound/|/reels/audio)[^\s)\]>`'\"]*", t)
+    if m:
+        res["cr_audio_url"] = m.group(0).rstrip(".,;")
+    # language
+    for lang in CR_LANGS:
+        ll = lang.lower()
+        if re.search(rf"\bin\s+{ll}(\s+language)?\s+only\b|\b{ll}(\s+language)?\s+only\b|\b(must|should|needs? to)\s+(all\s+)?be\s+in\s+{ll}\b|\b{ll}-language\b|\bwritten\s+in\s+{ll}\b|\bin\s+{ll}\b", low):
+            res["cr_lang"] = lang
+            break
+    # hashtags (a '#' glued to a word, not part of a URL or an entity)
+    tags = []
+    for h in re.findall(r"(?<![\w/&#])#([A-Za-z0-9_À-ɏ]{2,40})", t):
+        if h.lower() not in [x.lower() for x in tags]:
+            tags.append(h)
+    res["cr_tags"] = " ".join("#" + h for h in tags[:8])
+    # length
+    def _secs(num: str, unit: str) -> float:
+        v = float(num)
+        return v * 60.0 if unit.lower().startswith("min") else v
+    unit = r"(seconds?|secs?|s|minutes?|mins?)\b"
+    mm = re.search(rf"(\d+(?:\.\d+)?)\s*{unit}\s*(?:or\s+(?:longer|more|above|over)|\+|minimum|min\b)", low) \
+        or re.search(rf"(?:at\s+least|minimum(?:\s+of)?|min\.?|no\s+shorter\s+than|longer\s+than|over)\s*(\d+(?:\.\d+)?)\s*{unit}", low)
+    if mm:
+        res["cr_min_s"] = _secs(mm.group(1), mm.group(2))
+    mx = re.search(rf"(?:up\s+to|at\s+most|maximum(?:\s+of)?|max\.?|no\s+longer\s+than|no\s+more\s+than|under|within|shorter\s+than|less\s+than)\s*(\d+(?:\.\d+)?)\s*{unit}", low) \
+        or re.search(rf"(\d+(?:\.\d+)?)\s*{unit}\s*(?:or\s+(?:shorter|less|under)|max\b|maximum)", low)
+    if mx:
+        res["cr_max_s"] = _secs(mx.group(1), mx.group(2))
+    if res["cr_min_s"] and res["cr_max_s"] and res["cr_max_s"] < res["cr_min_s"]:
+        res["cr_max_s"] = 0.0
+    # post-time checklist: clauses ClipStream cannot apply itself but a poster must respect
+    items = []
+    pats = (r"repost", r"visible", r"likes?\b", r"comments?\b", r"public\b", r"disclos|#ad\b|sponsor|paid partnership",
+            r"\btag\b|mention", r"do not|don't|never|must not", r"watermark", r"original content", r"caption")
+    key_re = r"repost|visible|likes?\b|comments?\b|public\b|disclos|#ad\b|sponsor|\btag\b|mention|do not|don't|never|must not"
+    for sent in re.split(r"(?<=[.!?])\s+|\n+|[*\u2022]\s+|;\s+", t):
+        sent = re.sub(r"\s+", " ", sent).strip(" -*\u2022`")
+        sent = re.sub(r"^[A-Za-z &/]{3,30}:\s*", "", sent)          # drop a leading label such as "Length & Visibility:"
+        for clause in re.split(r",\s*(?:and\s+)?|\s+and\s+(?=do not|don't|never|must not)", sent):
+            c = clause.strip(" .-`")
+            if 10 <= len(c) <= 160 and re.search(key_re, c.lower()) and c not in items:
+                items.append(c[0].upper() + c[1:])
+    res["cr_checklist"] = items[:8]
+    res["cr_checked"] = []
+    res["cr_active"] = bool(res["cr_mute"] or res["cr_supplied_only"] or res["cr_lang"] != CR_LANG_OFF or res["cr_tags"]
+                            or res["cr_min_s"] or res["cr_max_s"] or res["cr_checklist"])
+    return res
+
+
+def cr_on() -> bool:
+    return bool(st.session_state.get("cr_active"))
+
+
+def cr_lang_code() -> str | None:
+    if not cr_on():
+        return None
+    return CR_LANGS.get(str(st.session_state.get("cr_lang") or ""))
+
+
+def cr_tag_list() -> list[str]:
+    if not cr_on():
+        return []
+    out = []
+    for w in re.split(r"[\s,]+", str(st.session_state.get("cr_tags") or "")):
+        w = w.strip().lstrip("#")
+        if w:
+            out.append("#" + w)
+    return out
+
+
+def _cr_set_music_widgets(replace: bool | None = None, mode: str | None = None, start: float | None = None, auto: bool | None = None) -> None:
+    ss = st.session_state
+    for p in CR_MUSIC_PREFIXES:
+        if replace is not None:
+            ss[f"{p}_replace"] = bool(replace)
+        if auto is not None:
+            ss[f"{p}_auto"] = bool(auto)
+        if mode is not None:
+            ss[f"{p}_mode"] = mode
+        if start is not None:
+            ss[f"{p}_manual"] = float(start)
+
+
+def cr_apply_effects() -> list[str]:
+    """Push the rules into the real settings (mute, track only, clip length). Returns plain-words notes."""
+    ss = st.session_state
+    notes = []
+    if not cr_on():
+        return notes
+    if ss.get("cr_mute") or ss.get("cr_supplied_only"):
+        ss["mute_original_audio"] = True
+        ss["ed_mute_orig"] = True
+        notes.append("Original sound is muted on new clips.")
+    if ss.get("cr_supplied_only"):
+        ss["music_replace_original"] = True
+        ss["music_auto_apply"] = True
+        _cr_set_music_widgets(replace=True, auto=True)
+        if float(ss.get("cr_hook_start") or 0) > 0:
+            ss["music_moment_mode"] = "Manual start"
+            ss["music_manual_start"] = float(ss["cr_hook_start"])
+            _cr_set_music_widgets(mode="Manual start", start=float(ss["cr_hook_start"]))
+        if music_ready():
+            notes.append(f"Only your supplied track ({ss.get('music_name') or 'track'}) plays on new clips.")
+        else:
+            notes.append("Upload the supplied track under Background Track (the app cannot fetch it from a link). Until then clips are silent, not wrong.")
+    lo, hi = float(ss.get("cr_min_s") or 0), float(ss.get("cr_max_s") or 0)
+    if (lo or hi) and "_cr_prev_len" not in ss:
+        ss["_cr_prev_len"] = (float(ss.get("desired_clip_seconds") or 30.0), float(ss.get("auto_clip_seconds") or 30.0))
+    for key in ("desired_clip_seconds", "auto_clip_seconds"):
+        cur = float(ss.get(key) or 30.0)
+        new = cur
+        if lo and new < lo:
+            new = lo
+        if hi and new > hi:
+            new = hi
+        if new != cur:
+            ss[key] = _clamp_secs(new, 30.0)
+    if lo or hi:
+        notes.append("Clip length set to fit " + (f"at least {lo:.0f}s" if lo else "") + (" and " if lo and hi else "") + (f"at most {hi:.0f}s" if hi else "") + ".")
+    if cr_lang_code():
+        notes.append(f"Hook, subtitles and captions come out in {ss.get('cr_lang')}.")
+    if cr_tag_list():
+        notes.append("Required hashtags are added to every caption: " + " ".join(cr_tag_list()) + ".")
+    return notes
+
+
+def cr_clear_effects(full: bool = False) -> None:
+    """Undo every effect the rules had and forget them. Used by Clear, Start New Job and (by default) Re-clip Fresh."""
+    ss = st.session_state
+    was = cr_on()
+    for k, v in cr_fresh_values().items():
+        ss[k] = v
+    for k in ("cr_w_mute", "cr_w_sup", "cr_w_lang", "cr_w_tags", "cr_w_min", "cr_w_max", "cr_w_hs", "cr_w_url", "cr_w_paste"):
+        ss.pop(k, None)
+    for k in [k for k in list(ss.keys()) if str(k).startswith("cr_chk_")]:
+        ss.pop(k, None)
+    ss["_tr_cache"] = {}
+    # the effects the rules switched on go back to normal
+    if was or full:
+        ss["mute_original_audio"] = False
+        ss.pop("ed_mute_orig", None)
+        ss["music_replace_original"] = False
+        ss["music_moment_mode"] = MUSIC_DEFAULTS["music_moment_mode"]
+        ss["music_manual_start"] = MUSIC_DEFAULTS["music_manual_start"]
+        _cr_set_music_widgets(replace=False, mode=MUSIC_DEFAULTS["music_moment_mode"], start=0.0)
+    prev = ss.pop("_cr_prev_len", None)
+    if prev:
+        ss["desired_clip_seconds"], ss["auto_clip_seconds"] = prev
+    return None
+
+
+# ---- translation (OpenAI if a key exists, else deep-translator if installed, else left as is) ----
+def _translate_batch(texts: list[str], lang_name: str) -> list[str] | None:
+    texts = [str(x or "") for x in texts]
+    if not any(t.strip() for t in texts):
+        return texts
+    client = None
+    try:
+        client = get_openai_client()
+    except Exception:
+        client = None
+    if client is not None:
+        try:
+            resp = client.chat.completions.create(
+                model="gpt-4o-mini", temperature=0.2, response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": f"Translate each string into natural {lang_name}. Keep hashtags, @handles, emojis and line breaks. "
+                                                  'Reply with JSON {"t": [..]} with exactly the same number of items, same order.'},
+                    {"role": "user", "content": json.dumps({"t": texts}, ensure_ascii=False)},
+                ])
+            data = json.loads(resp.choices[0].message.content)
+            out = data.get("t")
+            if isinstance(out, list) and len(out) == len(texts):
+                return [str(x) for x in out]
+        except Exception:
+            pass
+    try:
+        from deep_translator import GoogleTranslator  # optional
+        code = CR_LANGS.get(lang_name, "es")
+        tr = GoogleTranslator(source="auto", target=code)
+        return [tr.translate(t) if t.strip() else t for t in texts]
+    except Exception:
+        return None
+
+
+def cr_translate(texts: list[str]) -> list[str]:
+    """Translate into the rule language (cached). On failure returns the originals and remembers a warning."""
+    ss = st.session_state
+    code, lang = cr_lang_code(), str(ss.get("cr_lang") or "")
+    if not code:
+        return list(texts)
+    cache = ss.setdefault("_tr_cache", {})
+    todo = [t for t in dict.fromkeys(str(x or "") for x in texts) if t.strip() and (code, t) not in cache]
+    if todo:
+        got = _translate_batch(todo, lang)
+        if got is None:
+            ss["_cr_tr_failed"] = True
+        else:
+            for a, b in zip(todo, got):
+                cache[(code, a)] = b
+                cache.setdefault((code, b), b)   # already-translated text is not translated twice
+    return [cache.get((code, str(x or "")), str(x or "")) for x in texts]
+
+
+def rules_begin_clip() -> None:
+    st.session_state["_cr_tr_failed"] = False
+
+
+def rules_translation_failed() -> bool:
+    return bool(st.session_state.get("_cr_tr_failed")) and bool(cr_lang_code())
+
+
+def rules_localize_hook(hook: str) -> str:
+    if not cr_lang_code() or not str(hook or "").strip():
+        return hook
+    return normalize_english_subtitle_text(cr_translate([hook])[0])
+
+
+def rules_localize_cues(cues, max_chars: int = 26):
+    if not cr_lang_code() or not cues:
+        return cues
+    flat = [(" ".join(c[2]) if isinstance(c[2], (list, tuple)) else str(c[2]).replace("\n", " ")) for c in cues]
+    new = cr_translate(flat)
+    out = []
+    for c, txt in zip(cues, new):
+        lines = wrap_text_lines(txt, max_chars=max_chars, max_lines=3)
+        out.append((c[0], c[1], "\n".join(lines) if isinstance(c[2], str) else lines))
+    return out
+
+
+def rules_finish_copy(pack: dict) -> dict:
+    """Translate the social captions and make sure the required hashtags are in each one."""
+    if not cr_on() or not isinstance(pack, dict):
+        return pack
+    pack = dict(pack)
+    fields = [k for k in ("youtube", "instagram", "facebook", "caption", "description") if isinstance(pack.get(k), str) and pack.get(k).strip()]
+    if cr_lang_code() and fields:
+        new = cr_translate([pack[k] for k in fields])
+        for k, v in zip(fields, new):
+            pack[k] = v
+    tags = cr_tag_list()
+    if tags:
+        for k in ("youtube", "instagram", "facebook", "caption"):
+            v = str(pack.get(k) or "")
+            miss = [h for h in tags if h.lower() not in v.lower()]
+            if miss:
+                pack[k] = (v.rstrip() + ("\n\n" if v.strip() else "") + " ".join(miss)).strip()
+    return pack
+
+
+def rules_snapshot(rec_or_meta: dict, actual_seconds: float | None = None) -> dict:
+    ss = st.session_state
+    return {
+        "active": cr_on(), "mute": bool(ss.get("cr_mute") or ss.get("cr_supplied_only")),
+        "supplied_only": bool(ss.get("cr_supplied_only")), "lang": str(ss.get("cr_lang") or ""),
+        "tags": cr_tag_list(), "min_s": float(ss.get("cr_min_s") or 0), "max_s": float(ss.get("cr_max_s") or 0),
+        "translation_failed": rules_translation_failed(),
+        "track_used": bool(ss.get("cr_supplied_only") and music_ready()),
+    } if cr_on() else {"active": False}
+
+
+def cr_length_warning(seconds: float, label: str) -> str | None:
+    if not cr_on():
+        return None
+    lo, hi = float(st.session_state.get("cr_min_s") or 0), float(st.session_state.get("cr_max_s") or 0)
+    if lo and seconds + 0.25 < lo:
+        return f"{label}: only {seconds:.1f}s, the rules want at least {lo:.0f}s (the source had less to give)."
+    if hi and seconds - 0.25 > hi:
+        return f"{label}: {seconds:.1f}s is over the {hi:.0f}s limit in the rules."
+    return None
+
+
+def cr_qa_lines(cl: dict) -> list[tuple[str, str]]:
+    ss = st.session_state
+    meta = cl.get("meta") or {}
+    r = meta.get("rules") or {}
+    out: list[tuple[str, str]] = []
+    if not (r.get("active")):
+        return out
+    secs = None
+    try:
+        secs = float(meta.get("actual_seconds") or 0) or float(probe_video(cl["path"]).get("duration") or 0)
+    except Exception:
+        secs = None
+    if secs and (r.get("min_s") or r.get("max_s")):
+        lo, hi = float(r.get("min_s") or 0), float(r.get("max_s") or 0)
+        ok = (not lo or secs + 0.25 >= lo) and (not hi or secs - 0.25 <= hi)
+        out.append(("ok" if ok else "warn", f"Rule · length {secs:.1f}s " + ("meets the rule." if ok else "does NOT meet the rule (" + (f"min {lo:.0f}s" if lo else "") + (f" max {hi:.0f}s" if hi else "") + ").")))
+    if r.get("mute"):
+        if r.get("supplied_only"):
+            ok = bool(meta.get("music_applied")) and bool(meta.get("muted"))
+            out.append(("ok" if ok else "warn", "Rule · original sound muted, only the supplied track plays." if ok
+                        else "Rule · supplied-audio-only is NOT applied on this clip. Upload the track and use Stage 7 to add it."))
+        else:
+            out.append(("ok" if meta.get("muted") else "warn", "Rule · original sound muted." if meta.get("muted")
+                        else "Rule · original sound is still on this clip. Re-render with mute on."))
+    if r.get("lang") and r.get("lang") != CR_LANG_OFF:
+        if r.get("translation_failed"):
+            out.append(("warn", f"Rule · {r['lang']}: translation was not possible (add an OpenAI key or install deep-translator). Text is still in the original language."))
+        else:
+            out.append(("ok", f"Rule · hook, subtitles and captions were made in {r['lang']}."))
+    if r.get("tags"):
+        for plat in ("youtube", "instagram", "facebook", "caption"):
+            v = str(cl.get(plat) or "")
+            miss = [h for h in r["tags"] if h.lower() not in v.lower()]
+            if v and miss:
+                out.append(("warn", f"Rule · {plat.title()} text is missing {' '.join(miss)}."))
+        if not any(w[0] == "warn" and "missing" in w[1] for w in out):
+            out.append(("ok", "Rule · required hashtags " + " ".join(r["tags"]) + " are in the captions."))
+    for i, item in enumerate(ss.get("cr_checklist") or []):
+        done = item in (ss.get("cr_checked") or [])
+        out.append(("ok" if done else "info", ("Checked · " if done else "Before you post · ") + item))
+    return out
+
+
+def _cr_cb_read() -> None:
+    ss = st.session_state
+    src = str(ss.get("cr_paste") or "").strip() or str(ss.get("brief") or "")
+    if not src.strip():
+        ss["cr_msgs"] = ["Paste the rules (or write your brief above) first."]
+        return
+    paste = ss.get("cr_paste", "")
+    res = parse_campaign_rules(src)
+    for k, v in res.items():
+        ss[k] = v
+    ss["cr_paste"] = paste
+    for k in ("cr_w_mute", "cr_w_sup", "cr_w_lang", "cr_w_tags", "cr_w_min", "cr_w_max", "cr_w_hs", "cr_w_url"):
+        ss.pop(k, None)
+    for k in [k for k in list(ss.keys()) if str(k).startswith("cr_chk_")]:
+        ss.pop(k, None)
+    ss["cr_msgs"] = ["Rules read. Check them below, then press Apply." if res["cr_active"] else "No clear rules found in that text. You can still set them by hand below."]
+    ss["cr_active"] = False
+
+
+def _cr_cb_apply() -> None:
+    ss = st.session_state
+    ss["cr_mute"] = bool(ss.get("cr_w_mute", ss.get("cr_mute")))
+    ss["cr_supplied_only"] = bool(ss.get("cr_w_sup", ss.get("cr_supplied_only")))
+    ss["cr_lang"] = ss.get("cr_w_lang", ss.get("cr_lang")) or CR_LANG_OFF
+    ss["cr_tags"] = str(ss.get("cr_w_tags", ss.get("cr_tags")) or "").strip()
+    ss["cr_min_s"] = float(ss.get("cr_w_min", ss.get("cr_min_s")) or 0)
+    ss["cr_max_s"] = float(ss.get("cr_w_max", ss.get("cr_max_s")) or 0)
+    ss["cr_hook_start"] = float(ss.get("cr_w_hs", ss.get("cr_hook_start")) or 0)
+    ss["cr_audio_url"] = str(ss.get("cr_w_url", ss.get("cr_audio_url")) or "").strip()
+    if ss["cr_supplied_only"]:
+        ss["cr_mute"] = True
+    ss["cr_active"] = True
+    ss["cr_checked"] = [it for i, it in enumerate(ss.get("cr_checklist") or []) if ss.get(f"cr_chk_{i}")]
+    ss["cr_msgs"] = ["Rules applied: " + " ".join(cr_apply_effects())]
+    try:
+        save_workspace_state(checkpoint_label="campaign_rules")
+    except Exception:
+        pass
+
+
+def _cr_cb_clear() -> None:
+    cr_clear_effects()
+    st.session_state["cr_msgs"] = ["Campaign rules cleared. Nothing from them is left on."]
+
+
+CR_EXAMPLE = (
+    "Key rules to keep eligible:\n"
+    "* Audio: mute all original audio and use only the supplied audio, with the hook clearly audible.\n"
+    "* Language and caption: all on-screen text and your caption must be in Spanish only and include #YourTag.\n"
+    "* Length and visibility: must be 15 seconds or longer, keep likes and comments visible, and do not repost the same clip across platforms."
+)
+
+
+def _cr_cb_example() -> None:
+    st.session_state["cr_paste"] = CR_EXAMPLE
+    st.session_state["cr_w_paste"] = CR_EXAMPLE
+
+
+def render_campaign_rules_panel() -> None:
+    ss = st.session_state
+    for m in ss.pop("cr_msgs", []) or []:
+        st.info(m)
+    badge = " · ACTIVE" if cr_on() else ""
+    with st.expander(f"📜 Campaign rules (mute · language · hashtags · length){badge}", expanded=cr_on()):
+        st.caption("Paste the 'rules to keep eligible' part of any campaign. ClipStream reads it and turns the rules into real effects on your next clips. "
+                   "These rules belong to this job only: **Start new job** wipes them, and Re-clip Fresh wipes them unless you untick it.")
+        st.text_area("Rules text (optional, otherwise your brief above is read)", key="cr_paste", height=110)
+        b1, b2, b3 = st.columns([1.2, 1, 1])
+        with b1:
+            st.button("🔎 Read the rules", key="cr_read_btn", on_click=_cr_cb_read, width="stretch")
+        with b2:
+            st.button("Fill a generic example", key="cr_example_btn", on_click=_cr_cb_example, width="stretch")
+        with b3:
+            st.button("🧹 Clear campaign rules", key="cr_clear_btn", on_click=_cr_cb_clear, width="stretch")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.checkbox("Mute the original sound", value=bool(ss.get("cr_mute")), key="cr_w_mute")
+            st.checkbox("Use ONLY the supplied track (hook audible)", value=bool(ss.get("cr_supplied_only")), key="cr_w_sup")
+            st.selectbox("All on-screen text and captions in", CR_LANG_CHOICES,
+                         index=CR_LANG_CHOICES.index(ss.get("cr_lang")) if ss.get("cr_lang") in CR_LANG_CHOICES else 0, key="cr_w_lang")
+            st.text_input("Required hashtags (space separated)", value=str(ss.get("cr_tags") or ""), key="cr_w_tags")
+        with c2:
+            st.number_input("Clip must be at least (seconds, 0 = no rule)", 0.0, 600.0, float(ss.get("cr_min_s") or 0), 1.0, key="cr_w_min")
+            st.number_input("Clip must be at most (seconds, 0 = no rule)", 0.0, 600.0, float(ss.get("cr_max_s") or 0), 1.0, key="cr_w_max")
+            st.number_input("Hook starts at this second of the supplied track", 0.0, 600.0, float(ss.get("cr_hook_start") or 0), 1.0, key="cr_w_hs",
+                            help="0 = let the app pick the best moment of the track.")
+            st.text_input("Link to the supplied sound (a note only)", value=str(ss.get("cr_audio_url") or ""), key="cr_w_url")
+        if (ss.get("cr_w_sup") or ss.get("cr_supplied_only")) and not music_ready():
+            st.warning("The supplied sound must be uploaded as a file under **Background Track** (the app cannot download it from Instagram or TikTok). "
+                       "Until then new clips will have no sound.")
+        if ss.get("cr_checklist"):
+            st.markdown("**Before you post** (tick each as you check it)")
+            for i, item in enumerate(ss["cr_checklist"]):
+                st.checkbox(item, value=item in (ss.get("cr_checked") or []), key=f"cr_chk_{i}")
+        if (ss.get("cr_w_lang") or ss.get("cr_lang")) not in (None, CR_LANG_OFF) and not _has_translator():
+            st.warning("No translator found. Add an OpenAI key (OPENAI_API_KEY) or install `deep-translator` so hook, subtitles and captions can be translated. "
+                       "Without one the text stays in its original language and QA will say so.")
+        st.button("✅ Apply these rules", type="primary", key="cr_apply_btn", on_click=_cr_cb_apply, width="stretch")
+        if cr_on():
+            st.success("Active: " + " · ".join(filter(None, [
+                "muted" if (ss.get("cr_mute") or ss.get("cr_supplied_only")) else "",
+                "supplied track only" if ss.get("cr_supplied_only") else "",
+                str(ss.get("cr_lang")) if cr_lang_code() else "",
+                str(ss.get("cr_tags") or ""),
+                f"min {float(ss.get('cr_min_s')):.0f}s" if ss.get("cr_min_s") else "",
+                f"max {float(ss.get('cr_max_s')):.0f}s" if ss.get("cr_max_s") else "",
+            ])) or "rules saved")
+
+
+def _has_translator() -> bool:
+    try:
+        if get_openai_client() is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        import deep_translator  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+
 def init_state():
     defaults = {
         "workspace_key": _browser_ws_key() or ("session_" + uuid.uuid4().hex[:12]),
@@ -4284,6 +4781,8 @@ def init_state():
         defaults.setdefault(k, v)
     for k, v in SRC_HOOK_DEFAULTS.items():
         defaults.setdefault(k, v)
+    for k, v in CR_DEFAULTS.items():
+        defaults.setdefault(k, list(v) if isinstance(v, list) else v)
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
@@ -5813,6 +6312,7 @@ def qa_for_clip(cl: dict, platform: str) -> list[tuple[str, str]]:
         miss = [n for n, v in (("guest name", guest), ("show name", show), ("X tag", x_h)) if not v or v.lower() not in t.lower()]
         out.append(("ok" if (t and not miss) else "warn", "X caption has guest, show and X tag." if (t and not miss) else
                     "X caption is missing: " + (", ".join(miss) if t else "it is empty")))
+    out.extend(cr_qa_lines(cl))
     return out
 
 
@@ -6382,6 +6882,11 @@ def _cues_from_own_text(text: str, dur: float, w: int, h: int) -> list[tuple]:
 
 
 def _auto_cues_for_clip(cl: dict, dur: float, w: int, h: int) -> list[tuple]:
+    cues = _auto_cues_for_clip_raw(cl, dur, w, h)
+    return rules_localize_cues(cues, 26 if h >= w else 36)
+
+
+def _auto_cues_for_clip_raw(cl: dict, dur: float, w: int, h: int) -> list[tuple]:
     meta = cl.get("meta") or {}
     moments = meta.get("moments") or []
     wrap = 26 if h >= w else 36
@@ -6909,6 +7414,8 @@ def _cb_reclip_fresh() -> None:
     ss["mix_used_windows"], ss["mix_offered_windows"], ss["mix_signatures"] = {}, {}, []
     ss["go_ahead_clips"] = False
     ss["pending_hook_banner_scope"] = None
+    if ss.get("nj_clear_rules", True):
+        cr_clear_effects()
     sync_active_video_to_legacy_keys()
     _purge_widget_keys(prefixes=CLIP_WIDGET_PREFIXES)
     try:
@@ -6942,6 +7449,7 @@ def _cb_new_job() -> None:
         ss["music_path"], ss["music_name"] = None, None
     for _ok, _ov in OPT_DEFAULTS.items():
         ss[_ok] = _ov
+    cr_clear_effects(full=True)   # campaign rules never carry into the next job
     _purge_widget_keys(prefixes=JOB_KEY_PREFIXES, regexes=(_JOB_UPLOADER_RE, _HOOK_WIDGET_RE))
     new_key = "session_" + uuid.uuid4().hex[:12]
     ss["workspace_key"] = new_key
@@ -7019,6 +7527,7 @@ def render_new_job_panel() -> None:
         st.divider()
         st.markdown("**🔄 Re-clip the same video(s) from scratch**")
         st.caption("Keeps your video(s) but throws away the clips and the 'already used' spots, so this round is not affected by the last one.")
+        st.checkbox("Also clear campaign rules (mute, language, hashtags, length) so they do not carry over", value=True, key="nj_clear_rules")
         st.button("🔄 Re-clip fresh", key="nj_reclip_btn", on_click=_cb_reclip_fresh, disabled=not has_work, width="stretch")
 
         st.divider()
@@ -8308,6 +8817,7 @@ if page == "Campaign & Auto-Clipper":
             height=175,
             placeholder="Example: Post across YouTube Shorts, Instagram Reels & Facebook. Use standard corner logo watermark (not everywhere), stitch peak moments, fit 9:16 cleanly.",
         )
+        render_campaign_rules_panel()
 
         p_col, c_col, min_col = st.columns(3)
         with p_col:
@@ -8715,6 +9225,8 @@ if page == "Campaign & Auto-Clipper":
                 )
                 if not hook_on_now:
                     final_hook = ""
+                rules_begin_clip()
+                final_hook = rules_localize_hook(final_hook)
 
                 wrap_chars = 26 if default_asp in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
                 if not use_subs_now:
@@ -8733,6 +9245,7 @@ if page == "Campaign & Auto-Clipper":
                         clip_duration=stitched_sec,
                         transcripts=transcripts_map,
                     )
+                cues = rules_localize_cues(cues, wrap_chars)
 
                 try:
                     def _on_stage_msg(msg: str, c_idx: int = clip_num_global):
@@ -8804,6 +9317,8 @@ if page == "Campaign & Auto-Clipper":
                         clip_index=clip_num_global - 1,
                         caption_style="Hook / Viral",
                     ) if copy_wanted() else empty_copy_pack()
+                    copy_pack = rules_finish_copy(copy_pack)
+                    clip_meta["rules"] = rules_snapshot(clip_meta)
                     rec = {
                         "name": f"{clip_meta['title']} ({default_asp})",
                         "path": str(out_file),
@@ -8824,6 +9339,11 @@ if page == "Campaign & Auto-Clipper":
                     rec, _mus_msg = maybe_apply_music(rec)
                     rec.setdefault("meta", {}).update(snapshot_preset_meta())
                     rec["meta"]["wm_enabled"] = wm_active()
+                    _lw = cr_length_warning(actual_sec, f"Clip {clip_num_global}")
+                    if _lw:
+                        tally_msgs.append(_lw)
+                    if rules_translation_failed():
+                        tally_msgs.append(f"Clip {clip_num_global}: could not translate to {st.session_state.get('cr_lang')} (add an OpenAI key or install deep-translator).")
                     if _mus_msg:
                         tally_msgs.append(f"Clip {clip_num_global}: {_mus_msg}")
                     rendered_now.append(rec)
@@ -8990,6 +9510,9 @@ elif page == "Manual Clipper (Start → End)":
                                 fallback_text=spoken_now or final_hook,
                                 max_chars=wrap_chars,
                             )
+                    rules_begin_clip()
+                    final_hook = rules_localize_hook(final_hook)
+                    cues = rules_localize_cues(cues, wrap_chars)
                     vo_ed_path = st.session_state.get("voiceover_audio_path")
                     with st.spinner(f"Rendering manual clip ({start:.1f}s → {end:.1f}s) from {src_label}..."):
                         saved_srt = render_video(
@@ -9050,6 +9573,8 @@ elif page == "Manual Clipper (Start → End)":
                         clip_index=clip_idx - 1,
                         caption_style="Hook / Viral",
                     ) if copy_wanted() else empty_copy_pack()
+                    copy_pack = rules_finish_copy(copy_pack)
+                    c_meta["rules"] = rules_snapshot(c_meta)
                     st.session_state.clips.append({
                         "name": f"{clip_name} ({aspect})", "path": str(out), "clean_path": str(out.with_name(out.stem + "_clean.mp4")), "srt_path": saved_srt,
                         "start": start, "end": end, "source_offset": float(src_offset_ed), "aspect": aspect, "resolution": resolution,
