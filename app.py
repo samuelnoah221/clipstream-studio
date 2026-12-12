@@ -374,6 +374,9 @@ STATE_FIELDS += list(STYLE_DEFAULTS.keys()) + ["custom_looks"]
 
 # ----------------------------- CORE HELPERS -----------------------------
 def run_cmd(args: list[str], timeout: int | None = 300) -> subprocess.CompletedProcess[str]:
+    if args and args[0] == "ffmpeg":
+        # cap encoder threads: small hosts run out of memory when FFmpeg uses every core
+        args = [*args[:-1], "-threads", "2", args[-1]]
     try:
         return subprocess.run(
             args,
@@ -9207,7 +9210,7 @@ if page == "Campaign & Auto-Clipper":
             vi = st.session_state.video_info
             size_mb = round((vi.get("size") or Path(st.session_state.source_video).stat().st_size) / (1024 * 1024), 1)
             st.markdown(f"#### Active Video Preview — `{st.session_state.video_name or 'Video'}`")
-            if size_mb < 200:
+            if size_mb < 50:
                 st.video(st.session_state.source_video)
             else:
                 st.info(f"Large file ({size_mb} MB) saved to disk—inline preview paused to save RAM. Break into 3 or 5 parts below.")
