@@ -3158,8 +3158,8 @@ def build_frame_stage_filter(
     vignette_step = ",vignette=PI/4.5" if is_vertical else ""
     return (
         f"[{in_label}]split[{bg_lbl}_raw][{fg_lbl}_raw];"
-        f"[{bg_lbl}_raw]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={out_w}:{out_h}:(iw-{out_w})/2:(ih-{out_h})/2,gblur=sigma=24:steps=2,"
+        f"[{bg_lbl}_raw]scale={out_w//8*2}:{out_h//8*2}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+        f"crop={out_w//8*2}:{out_h//8*2},gblur=sigma=6:steps=1,scale={out_w}:{out_h}:flags=bilinear,"
         f"eq=brightness=-0.12:saturation=1.08:contrast=1.05{vignette_step},setsar=1[{bg_lbl}];"
         f"[{fg_lbl}_raw]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
         f"eq=contrast=1.03:saturation=1.04,setsar=1[{fg_lbl}];"
@@ -3642,7 +3642,7 @@ def render_video(
                 "-movflags", "+faststart",
                 output,
             ]
-            p = run_cmd(args, timeout=600)
+            p = run_cmd(args, timeout=1800)
             if p.returncode == 0 and Path(output).exists() and Path(output).stat().st_size > 0:
                 return saved_srt
             if ascii_flag:
@@ -3744,14 +3744,14 @@ def render_stitched_clip(
                     if (mute_original or not _sa)
                     else f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad=pad_dur={_d:.2f},atrim=0:{_d:.2f},asetpts=PTS-STARTPTS[aseg]"
                 )
-                tail = ["-map", "[vseg]", "-map", "[aseg]", "-t", str(_d), "-c:v", "libx264", "-preset", encode_preset,
-                        "-crf", str(int(crf)), "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k",
+                tail = ["-map", "[vseg]", "-map", "[aseg]", "-t", str(_d), "-c:v", "libx264", "-preset", "ultrafast",
+                        "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k",
                         "-movflags", "+faststart", str(seg_p)]
-                r1 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", f"{vf_seg};{af_seg}"] + tail, timeout=300)
+                r1 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", f"{vf_seg};{af_seg}"] + tail, timeout=1200)
                 if r1.returncode != 0 or not seg_p.exists() or seg_p.stat().st_size == 0:
                     no_aud = (f"{vf_seg};anullsrc=r=44100:cl=stereo:d={_d:.2f},"
                               "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aseg]")
-                    r2 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", no_aud] + tail, timeout=300)
+                    r2 = run_cmd(["ffmpeg", "-y", "-ss", str(_s), "-t", str(_d), "-i", _ms, "-filter_complex", no_aud] + tail, timeout=1200)
                     if r2.returncode != 0 or not seg_p.exists() or seg_p.stat().st_size == 0:
                         raise RuntimeError(r2.stderr[-1800:] or r1.stderr[-1800:] or f"Failed segment {idx + 1}.")
                 return seg_p
@@ -3892,7 +3892,7 @@ def render_stitched_clip(
                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                     "-movflags", "+faststart", output,
                 ]
-                p = run_cmd(cmd, timeout=450)
+                p = run_cmd(cmd, timeout=1800)
                 if p.returncode == 0 and Path(output).exists() and Path(output).stat().st_size > 0:
                     return saved_srt
                 if ascii_flag:
@@ -6795,7 +6795,7 @@ def render_pro_editor() -> None:
 #    Windows and Mac, and is accepted by TikTok, Instagram, YouTube, Facebook, X and WhatsApp.
 SOCIAL_AUDIO_RATES = {44100, 48000}
 SOCIAL_OK_PROFILES = {"baseline", "constrained baseline", "main", "high"}
-SOCIAL_LAZY_ABOVE_MB = 250  # bigger files are read only when the download is clicked
+SOCIAL_LAZY_ABOVE_MB = 0  # bigger files are read only when the download is clicked
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -6997,6 +6997,15 @@ def _safe_download_button(label: str, path: str, file_name: str, mime: str, key:
             last_exc = exc
     if last_exc:
         raise last_exc
+
+
+def _lazy_zip_button(label: str, items: list, file_name: str, key: str, manifest_text: str | None = None, **kw):
+    try:
+        return st.download_button(label, data=lambda: build_zip_bytes(items, manifest_text=manifest_text),
+                                  file_name=file_name, mime="application/zip", key=key, on_click="ignore", **kw)
+    except Exception:  # older Streamlit
+        return st.download_button(label, build_zip_bytes(items, manifest_text=manifest_text),
+                                  file_name=file_name, mime="application/zip", key=key, **kw)
 
 
 def _clip_download_name(cl: dict, idx: int) -> str:
@@ -8443,7 +8452,7 @@ def render_drive_import() -> None:
 # "Edit & Export" holds every editing tool (zoom, trim, colour, hook, music...).
 WATCH_MODE = "▶ Watch & Review"
 EDIT_MODE = "✏️ Edit & Export"
-VIEWER_EMBED_MAX_MB = 30  # bigger files use Streamlit's own player (still has a CC button)
+VIEWER_EMBED_MAX_MB = 8  # bigger files use Streamlit's own player (still has a CC button)
 
 
 def _vtt_time(seconds: float) -> str:
@@ -9232,20 +9241,13 @@ if page == "Campaign & Auto-Clipper":
                         for p in st.session_state.broken_parts if Path(p["path"]).exists()
                     ]
                     if zip_items:
-                        st.download_button(
-                            f"📦 Download All {len(zip_items)} Parts (.ZIP)",
-                            build_zip_bytes(zip_items),
-                            file_name=f"{safe_name(st.session_state.video_name or 'video')}_{len(zip_items)}_parts.zip",
-                            mime="application/zip",
-                            key="wf_dl_all_parts_zip",
-                            width="stretch",
-                        )
+                        _lazy_zip_button(f"📦 Download All {len(zip_items)} Parts (.ZIP)", zip_items, f"{safe_name(st.session_state.video_name or 'video')}_{len(zip_items)}_parts.zip", "wf_dl_all_parts_zip", width="stretch")
                     for p in st.session_state.broken_parts:
                         p_mb = round(p["info"]["size"] / (1024 * 1024), 1)
                         st.write(f"**{p['label']}**: {fmt_time(p['start_in_source'])} – {fmt_time(p['end_in_source'])} ({fmt_time(p['info']['duration'])} · {p_mb} MB)")
                         if Path(p["path"]).exists():
-                            with open(p["path"], "rb") as fh:
-                                st.download_button(f"⬇ Download {p['label']}", fh, file_name=Path(p["path"]).name, key=f"wf_dl_part_{p['part_num']}")
+                            _safe_download_button(f"⬇ Download {p['label']}", p["path"], Path(p["path"]).name,
+                                                  "video/mp4", f"wf_dl_part_{p['part_num']}")
 
     with right_col:
         brief_files = st.file_uploader(
@@ -10164,14 +10166,8 @@ elif page == "Saved Work":
                         for c_i, sc in enumerate(w_item["clips"]):
                             st.markdown(f"**{c_i + 1}. {sc['name']}** {('· ' + sc['aspect']) if sc.get('aspect') else ''}")
                             st.video(sc["path"])
-                            with open(sc["path"], "rb") as fh_sc:
-                                st.download_button(
-                                    f"⬇ Download clip {c_i + 1}",
-                                    fh_sc,
-                                    file_name=Path(sc["path"]).name,
-                                    mime="video/mp4",
-                                    key=f"sw_dl_{w_item['key']}_{c_i}",
-                                )
+                            _safe_download_button(f"⬇ Download clip {c_i + 1}", sc["path"], Path(sc["path"]).name,
+                                                  "video/mp4", f"sw_dl_{w_item['key']}_{c_i}")
 
                 if not w_item["current"]:
                     with st.expander("Delete this saved project"):
@@ -10250,14 +10246,7 @@ if page == "Videos Extracted":
                         short_zip_items.append((f"clip_{i+1}_{safe_name(cl['name'])}.srt", cl["srt_path"]))
                 if short_zip_items:
                     manifest_txt = build_clips_manifest_text(st.session_state.clips, st.session_state.get("project_name", "My campaign"))
-                    st.download_button(
-                        "📦 Download All Clips + Copy (.ZIP)",
-                        build_zip_bytes(short_zip_items, manifest_text=manifest_txt),
-                        file_name=f"{safe_name(st.session_state.project_name)}_clips.zip",
-                        mime="application/zip",
-                        key="wf_dl_all_shorts_zip",
-                        width="stretch",
-                    )
+                    _lazy_zip_button("📦 Download All Clips + Copy (.ZIP)", short_zip_items, f"{safe_name(st.session_state.project_name)}_clips.zip", "wf_dl_all_shorts_zip", manifest_text=manifest_txt, width="stretch")
             with sec4_clr_col:
                 if st.button("🗑️ Clear All Clips", key="clear_all_clips_btn", width="stretch"):
                     clear_rendered_clips_only()
