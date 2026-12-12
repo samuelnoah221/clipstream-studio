@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import gc
 import html
 import io
@@ -101,6 +102,8 @@ textarea,input{border-radius:10px!important}
 .st-key-nav_page_radio label[data-baseweb="radio"]:has(input:checked){background:linear-gradient(120deg,#6d6bff,#8b5cf6);border-color:transparent;box-shadow:0 6px 18px rgba(109,107,255,.35)}
 .st-key-nav_page_radio label[data-baseweb="radio"]:has(input:checked) p{color:#fff;font-weight:700}
 .st-key-nav_page_radio label[data-baseweb="radio"] p{font-size:.95rem;font-weight:600;margin:0}
+.block-container{padding-top:2.5rem;padding-bottom:3rem}
+@media (max-width:640px){.block-container{padding-left:.8rem;padding-right:.8rem}.stButton button,.stDownloadButton button{width:100%;min-height:44px}}
 .qs-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 1rem 0}
 .qs-card{background:linear-gradient(160deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:16px 18px}
 .qs-n{width:30px;height:30px;border-radius:50%;background:linear-gradient(120deg,#6d6bff,#22d3a6);color:#04131a;font-weight:800;display:flex;align-items:center;justify-content:center;margin-bottom:8px}
@@ -702,6 +705,8 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
     for k in CR_KEYS:
         _v = st.session_state.get(k, CR_DEFAULTS[k])
         payload[k] = list(_v) if isinstance(_v, list) else _v
+    payload["hook_by_source"] = dict(st.session_state.get("hook_by_source") or {})
+    payload["text_owner_id"] = st.session_state.get("text_owner_id")
     return payload
 
 
@@ -761,6 +766,9 @@ def apply_state_payload(data: dict) -> bool:
     for field in STATE_FIELDS:
         if field in data and data[field] is not None:
             st.session_state[field] = data[field]
+    # hooks belong to the saved job; older saves have neither key
+    st.session_state["hook_by_source"] = dict(data.get("hook_by_source") or {})
+    st.session_state["text_owner_id"] = data.get("text_owner_id")
     # campaign rules belong to the job that saved them: a job saved without rules loads with none
     for _k, _v in CR_DEFAULTS.items():
         if data.get(_k) is None:
@@ -3374,6 +3382,58 @@ def _drawtext_subtitle_filters(
     return filters
 
 
+def ui_fragment(func):
+    """Changing a control inside this section reruns only the section; settings are still auto-saved."""
+    if not hasattr(st, "fragment"):
+        return func
+
+    @functools.wraps(func)
+    def body(*args, **kwargs):
+        func(*args, **kwargs)
+        auto = globals().get("autosave_workspace")
+        if auto:
+            auto()
+
+    return st.fragment(body)
+
+
+# ----------------------------- SHARED FFMPEG BUILDERS -----------------------------
+def logo_filter_parts(base_label: str, logo_idx: int, out_label: str, out_w: int, mode: str, clip_dur: float) -> list[str]:
+    """The only place a logo overlay is built (new renders and finished clips)."""
+    lw, lxy, lalpha, lena = logo_geometry(out_w, mode, st.session_state.get("logo_position", LOGO_POSITIONS[0]), clip_dur)
+    return [
+        f"[{logo_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={lalpha:.2f}[logo]",
+        f"[{base_label}][logo]overlay={lxy}:format=auto{lena}[{out_label}]",
+    ]
+
+
+def encode_filtered_clip(src: str, out: Path, *, vf: str | None = None, graph: str | None = None,
+                         extra_inputs: tuple = (), crf: int = 21, preset: str = "veryfast",
+                         timeout: int = 1800) -> tuple[bool, str]:
+    """Re-encode a finished clip with a video filter. Audio is copied, or converted to AAC if copying fails.
+    A failed attempt never leaves a partial file behind."""
+    cmd = ["ffmpeg", "-y", "-i", src]
+    for extra in extra_inputs:
+        cmd += ["-i", str(extra)]
+    if graph:
+        cmd += ["-filter_complex", graph, "-map", "[vout]"]
+    else:
+        cmd += ["-vf", vf or "null", "-map", "0:v:0"]
+    cmd += ["-map", "0:a?", "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
+    err = ""
+    for audio in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "128k"]):
+        try:
+            res = run_cmd([*cmd, *audio, "-movflags", "+faststart", str(out)], timeout=timeout)
+        except Exception as exc:
+            out.unlink(missing_ok=True)
+            return False, str(exc)
+        if res.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            return True, ""
+        out.unlink(missing_ok=True)
+        err = (res.stderr or "")[-1500:]
+    return False, err or "FFmpeg failed."
+
+
 def append_overlays_and_subs(
     graph: list[str],
     current_label: str,
@@ -3435,11 +3495,7 @@ def append_overlays_and_subs(
         current = "vhook"
 
     if logo and Path(logo).exists() and logo_input_idx is not None:
-        lw, lxy, lalpha, lena = logo_geometry(out_w, logo_watermark_mode, st.session_state.get("logo_position", LOGO_POSITIONS[0]), clip_duration)
-        graph.append(
-            f"[{logo_input_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={lalpha:.2f}[logo]"
-        )
-        graph.append(f"[{current}][logo]overlay={lxy}:format=auto{lena}[vlogo]")
+        graph += logo_filter_parts(current, logo_input_idx, "vlogo", out_w, logo_watermark_mode, clip_duration)
         current = "vlogo"
 
     _wm_f = text_watermark_filter(out_w, out_h, temp_text_files) if text_wm else None
@@ -3518,14 +3574,15 @@ def build_audio_stage(
             f"[{input_spec}]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={mix_orig_vol:.2f}[orig_a];"
             f"[{vo_input_idx}:a]atrim=0:{clip_duration:.2f},asetpts=PTS-STARTPTS,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={safe_vo_vol:.2f}[vo_a];"
-            f"[orig_a][vo_a]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            f"[orig_a][vo_a]amix=inputs=2:duration=first:dropout_transition=2"
+            + (",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100" if normalize_audio else "") + "[aout]"
         )
         return "[aout]", True
 
     if normalize_audio:
         graph.append(
             f"[{input_spec}]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"volume={safe_orig_vol:.2f},loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+            f"volume={safe_orig_vol:.2f},loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100[aout]"
         )
         return "[aout]", True
 
@@ -3917,72 +3974,12 @@ def apply_logo_to_clip(
     logo_path: str | None,
     logo_watermark_mode: str = "Standard Corner (Subtle)",
 ) -> tuple[dict, str]:
-    src_p = clip_rec.get("path") or ""
-    if not src_p or not Path(src_p).exists():
-        return clip_rec, "Skipped (clip video file not found)."
-    if not logo_path or not Path(logo_path).exists():
-        return clip_rec, "Skipped (upload a brand logo first)."
-    if not ffmpeg_ready():
-        return clip_rec, "Skipped (FFmpeg not available)."
-
-    try:
-        info = probe_video(src_p)
-        clip_dur = max(0.5, float(info.get("duration") or 10.0))
-    except Exception:
-        clip_dur = max(0.5, float(clip_rec.get("end", 10)) - float(clip_rec.get("start", 0)))
-
-    ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
-    out_mp4 = ws_dir / f"{safe_name(Path(src_p).stem)}_logo_{next(tempfile._get_candidate_names())}.mp4"
-    wm_mode = logo_watermark_mode if logo_watermark_mode in LOGO_WATERMARK_MODES else "Standard Corner (Subtle)"
-
-    if wm_mode == "Solid Corner":
-        vf_complex = (
-            "[0:v]setsar=1[vbase];"
-            "[1:v]scale=iw*0.12:-1:flags=bilinear[logo];"
-            "[vbase][logo]overlay=W-w-20:20:format=auto[vout]"
-        )
-    elif wm_mode == "Standard Corner (First 8s)":
-        wm_end = min(max(1.0, clip_dur), 8.0)
-        vf_complex = (
-            "[0:v]setsar=1[vbase];"
-            "[1:v]scale=iw*0.12:-1:flags=bilinear,format=rgba,colorchannelmixer=aa=0.78[logo];"
-            f"[vbase][logo]overlay=W-w-20:20:format=auto:enable='between(t,0,{wm_end:.2f})'[vout]"
-        )
-    else:
-        vf_complex = (
-            "[0:v]setsar=1[vbase];"
-            "[1:v]scale=iw*0.12:-1:flags=bilinear,format=rgba,colorchannelmixer=aa=0.78[logo];"
-            "[vbase][logo]overlay=W-w-20:20:format=auto[vout]"
-        )
-
-    res = run_cmd([
-        "ffmpeg", "-y", "-i", src_p, "-i", str(logo_path),
-        "-filter_complex", vf_complex,
-        "-map", "[vout]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-        "-pix_fmt", "yuv420p", "-c:a", "copy",
-        "-movflags", "+faststart", str(out_mp4),
-    ], timeout=450)
-
-    if res.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
-        res = run_cmd([
-            "ffmpeg", "-y", "-i", src_p, "-i", str(logo_path),
-            "-filter_complex", vf_complex,
-            "-map", "[vout]", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-            "-movflags", "+faststart", str(out_mp4),
-        ], timeout=450)
-
-    if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 0:
-        updated = dict(clip_rec)
-        updated["path"] = str(out_mp4)
-        updated_meta = dict(clip_rec.get("meta") or {})
-        updated_meta["logo_watermark_mode"] = wm_mode
-        updated_meta["logo_applied"] = True
-        updated["meta"] = updated_meta
-        return updated, f"Applied logo ({wm_mode})."
-    return clip_rec, (res.stderr[-1500:] or "Logo overlay failed.")
+    """Kept for existing callers; uses the same logo stamp as everything else."""
+    mode = logo_watermark_mode if logo_watermark_mode in LOGO_WATERMARK_MODES else "Standard Corner (Subtle)"
+    updated, msg = stamp_logo_onto_existing_clip(clip_rec, logo_path, mode)
+    if updated is not clip_rec:
+        updated["meta"]["logo_applied"] = True
+    return updated, msg
 
 
 def burn_subtitles_into_clip(
@@ -4836,21 +4833,12 @@ def stamp_logo_onto_existing_clip(
     except Exception:
         clip_dur, w_px = 10.0, 720
     pos = st.session_state.get("logo_position", LOGO_POSITIONS[0])
-    lw, lxy, lalpha, lena = logo_geometry(w_px, watermark_mode, pos, clip_dur)
-    vf = (
-        f"[1:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={lalpha:.2f}[logo];"
-        f"[0:v][logo]overlay={lxy}:format=auto{lena}[vout]"
-    )
     ws_dir = workspace_dir(st.session_state.get("workspace_key", "default"))
     out_mp4 = ws_dir / f"{safe_name(Path(src_p).stem)}_logo_{next(tempfile._get_candidate_names())}.mp4"
-    res = run_cmd([
-        "ffmpeg", "-y", "-i", src_p, "-i", str(logo_file_path), "-filter_complex", vf,
-        "-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out_mp4),
-    ], timeout=450)
-    if res.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
-        out_mp4.unlink(missing_ok=True)
-        return clip_rec, (res.stderr[-1500:] or "Logo stamp failed.")
+    graph = ";".join(logo_filter_parts("0:v", 1, "vout", w_px, watermark_mode, clip_dur))
+    ok, err = encode_filtered_clip(src_p, out_mp4, graph=graph, extra_inputs=(logo_file_path,))
+    if not ok:
+        return clip_rec, (err or "Logo stamp failed.")
     updated = dict(clip_rec)
     meta = dict(clip_rec.get("meta") or {})
     updated["path"] = str(out_mp4)
@@ -4982,6 +4970,7 @@ def _ls_pull() -> None:
         ss["ls_cap_pos"] = CAPTION_POSITIONS[0]
 
 
+@ui_fragment
 def render_look_studio(prefix: str = "ls"):
     """Logo, hook banner and caption editors (size, position, colours) with a live preview frame.
     Hook and caption each keep their own bold / colour / box / position settings."""
@@ -5254,7 +5243,7 @@ def mix_music_into_file(base: str, out_path: str, music: str, start: float, clip
     music_chain = f"[1:a]{fmt},atrim=0:{D:.2f},asetpts=PTS-STARTPTS,volume={gain_db:.2f}dB{fades}[m]"
 
     use_orig = bool(has_orig_audio and not replace_original)
-    vn = "loudnorm=I=-16:TP=-3:LRA=9," if (normalize_voice and use_orig) else ""   # voice peaks stay under -3 dB
+    vn = "loudnorm=I=-16:TP=-3:LRA=9,aresample=48000," if (normalize_voice and use_orig) else ""   # voice peaks stay under -3 dB
     if use_orig and duck:
         graph = (
             f"[0:a]{vn}{fmt},apad=whole_dur={D:.2f},asplit=2[o1][o2];{music_chain};"
@@ -5403,6 +5392,7 @@ def _cb_music_preset(prefix: str) -> None:
         ss[f"{prefix}_under"], ss[f"{prefix}_norm"], ss[f"{prefix}_duck"] = p[1], p[2], True
 
 
+@ui_fragment
 def render_music_panel(prefix: str = "mus", clip_len: float | None = None) -> None:
     """Upload + settings. Values are stored in session_state (music_*), so every page shares them."""
     ss = st.session_state
@@ -6036,14 +6026,9 @@ def stamp_text_watermark_onto_clip(clip_rec: dict) -> tuple[dict, str]:
     out = workspace_dir(ss.get("workspace_key", "default")) / f"{safe_name(Path(src).stem)}_wm_{next(tempfile._get_candidate_names())}{Path(src).suffix or '.mp4'}"
     try:
         vf = text_watermark_filter(w, h, tmp)
-        res = run_cmd([
-            "ffmpeg", "-y", "-i", src, "-vf", vf, "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
-            "-c:a", "copy", "-movflags", "+faststart", str(out),
-        ], timeout=900)
-        if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            out.unlink(missing_ok=True)
-            return clip_rec, "Watermark failed (clip kept safe): " + (res.stderr or "")[-600:]
+        ok, err = encode_filtered_clip(src, out, vf=vf, crf=16, preset="medium")
+        if not ok:
+            return clip_rec, "Watermark failed (clip kept safe): " + err[-600:]
     finally:
         for t in tmp:
             Path(t).unlink(missing_ok=True)
@@ -6672,6 +6657,7 @@ def pro_preview_frame(clip_rec: dict, opts: dict, at: float) -> Path | None:
     return out if (res.returncode == 0 and out.exists() and out.stat().st_size > 0) else None
 
 
+@ui_fragment
 def render_pro_editor() -> None:
     ss = st.session_state
     st.subheader("Stage 8 · Pro Editor (CapCut-style polish)")
@@ -7248,7 +7234,150 @@ def render_download_center(idx: int, key_prefix: str) -> None:
 
 
 # ----------------------------- NAVIGATION, LANDING & POLISH ------------
+# ----------------------------- QUICK MODE: UPLOAD -> CLIP -> EXPORT ---------------
+def clean_temp_files(min_age_s: int = 600) -> tuple[int, float]:
+    """Delete leftover render scraps. Videos, clips, subtitles and saved work are never touched."""
+    ws = workspace_dir(st.session_state.get("workspace_key", "default"))
+    patterns = ("hook_*.txt", "caption*_*.txt", "captions_*.ass", "frame_*.jpg", "contact_*.jpg", "audio_*.mp3", "vo_raw_*.mp3")
+    count, freed, now = 0, 0, time.time()
+    for folder in {WORK_DIR, ws}:
+        for pattern in patterns:
+            for f in Path(folder).glob(pattern):
+                try:
+                    info = f.stat()
+                    if now - info.st_mtime >= min_age_s:
+                        f.unlink()
+                        count, freed = count + 1, freed + info.st_size
+                except OSError:
+                    pass
+    gc.collect()
+    return count, round(freed / (1024 * 1024), 1)
+
+
+def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[str]]:
+    """Pick the strongest continuous moments of the loaded video(s) and render 9:16 720p clips."""
+    ss = st.session_state
+    keys = ("auto_clip_seconds", "auto_clip_count", "moments_per_clip")
+    before = {k: ss.get(k) for k in keys}
+    ss["auto_clip_seconds"], ss["auto_clip_count"], ss["moments_per_clip"] = float(seconds), int(count), 1
+    try:
+        cands = refresh_auto_candidates("pick_new")
+    finally:
+        for k, v in before.items():
+            ss[k] = v
+
+    ws_dir = workspace_dir(ss.get("workspace_key", "default"))
+    infos = {v.get("path"): (v.get("info") or {}) for v in ss.get("source_videos") or []}
+    typed_hook = normalize_english_subtitle_text(str(ss.get("custom_hook_fallback") or ""))[:64]
+    wm_mode = ss.get("logo_watermark_mode", "Standard Corner (Subtle)")
+    made, errors = 0, []
+    bar = st.progress(0.0, text="Making clips...")
+    for i, cand in enumerate(cands):
+        moments = cand.get("moments") or []
+        if not moments:
+            continue
+        number = len(ss.get("clips") or []) + 1
+        source = moments[0]["source"]
+        info = infos.get(source) or probe_video(source)
+        seconds_planned = sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments)
+        stem = f"quick_clip{number}_{uuid.uuid4().hex[:6]}"
+        out = ws_dir / f"{stem}.mp4"
+        clean = ws_dir / f"{stem}_clean.mp4"
+        try:
+            rules_begin_clip()
+            hook = rules_localize_hook(typed_hook) if typed_hook else ""
+            render_stitched_clip(
+                source=source, output=str(out), clean_output_path=str(clean), moments=moments,
+                aspect="9:16 Vertical", resolution="720p HD", crf=22, logo=ss.get("logo_path"),
+                hook_banner_text=hook, hook_banner_duration=hook_banner_seconds(ss.get("hook_banner_scope")),
+                src_w=int(info.get("width") or 1280), src_h=int(info.get("height") or 720),
+                encode_preset="ultrafast", fit_mode=SMART_FIT, mute_original=mute, logo_watermark_mode=wm_mode,
+            )
+            start = float(moments[0]["start"])
+            meta = {**cand, "mode": "Quick Mode", "moments": moments, "start": start,
+                    "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": SMART_FIT,
+                    "logo_watermark_mode": wm_mode, "muted": mute, "hook": hook, "hook_enabled": bool(hook),
+                    "subtitles_burned_en": False}
+            pack = rules_finish_copy(empty_copy_pack())
+            meta["rules"] = rules_snapshot(meta)
+            rec = {"name": f"Quick clip {number} (9:16)", "path": str(out), "clean_path": str(clean),
+                   "srt_path": None, "start": start, "end": meta["end"], "aspect": "9:16 Vertical",
+                   "resolution": "720p HD", "meta": meta,
+                   **{k: pack[k] for k in ("caption_style", "youtube", "instagram", "facebook", "caption", "description")}}
+            rec, _ = maybe_apply_music(rec)
+            rec.setdefault("meta", {}).update(snapshot_preset_meta())
+            rec["meta"]["wm_enabled"] = wm_active()
+            ss["clips"] = list(ss.get("clips") or []) + [rec]
+            used = dict(ss.get("mix_used_windows") or {})
+            for m in moments:
+                used.setdefault(m["source"], []).append([round(float(m["start"]), 1), round(float(m["end"]), 1)])
+            ss["mix_used_windows"] = used
+            made += 1
+        except Exception as exc:
+            out.unlink(missing_ok=True)
+            clean.unlink(missing_ok=True)
+            errors.append(f"Clip {number}: {str(exc)[-600:]}")
+        bar.progress((i + 1) / max(1, len(cands)), text=f"Made {made} of {len(cands)}")
+    ss.pop("_clean_notes", None)
+    ss["auto_candidates"] = []
+    sync_legacy_keys_to_active_video()
+    if made:
+        save_workspace_state(checkpoint_label="quick_rendered")
+    return made, errors
+
+
+def render_quick_mode() -> None:
+    ss = st.session_state
+    st.subheader("⚡ Quick Mode")
+
+    st.markdown("**1 · Upload**")
+    loaded = list(ss.get("source_videos") or [])
+    if loaded:
+        st.caption("Loaded: " + ", ".join(str(v.get("name")) for v in loaded))
+    if len(loaded) < MAX_SOURCE_VIDEOS:
+        # a new key after each load releases the uploaded bytes from memory
+        up = st.file_uploader("Choose a video", type=["mp4", "mov", "m4v", "webm", "mkv"],
+                              key=f"wf_video_upq_{ss.get('_quick_up_n', 0)}")
+        if up is not None:
+            if up.size > MAX_UPLOAD_MB * 1024 * 1024:
+                st.error(f"That file is over the {MAX_UPLOAD_MB} MB limit.")
+            else:
+                try:
+                    with st.spinner("Saving and checking your video..."):
+                        add_source_video_slot(up.name, save_upload(up))
+                    ss["_quick_up_n"] = ss.get("_quick_up_n", 0) + 1
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Video error: {exc}")
+
+    st.markdown("**2 · Clip**")
+    st.text_input("Your hook (optional)", key="custom_hook_fallback", max_chars=64,
+                  placeholder="Leave blank for no hook")
+    c1, c2 = st.columns(2)
+    seconds = c1.number_input("Seconds per clip", float(MIN_CLIP_SECONDS), float(MAX_CLIP_SECONDS), 30.0, 1.0, key="quick_seconds")
+    count = c2.number_input("Number of clips", 1, 6, 1, 1, key="quick_count")
+    mute = st.checkbox("Mute original sound", key="quick_mute")
+    if st.button("✂️ Make clips", type="primary", width="stretch", key="quick_go",
+                 disabled=not (ss.get("source_videos") and ffmpeg_ready())):
+        made, errors = quick_make_clips(seconds, int(count), mute)
+        if made:
+            st.success(f"Made {made} clip(s). Download below.")
+        elif not errors:
+            st.warning("No unused moments left. Try shorter clips, or use Re-clip fresh.")
+        for msg in errors:
+            st.error(msg)
+
+    st.markdown("**3 · Export**")
+    clips = [(i, c) for i, c in enumerate(ss.get("clips") or []) if c.get("path") and Path(c["path"]).exists()]
+    if not clips:
+        st.caption("Your finished clips will appear here.")
+    for i, clip in reversed(clips):
+        _safe_download_button(f"⬇ {clip.get('name', 'Clip')}", clip["path"], Path(clip["path"]).name,
+                              "video/mp4", f"quick_dl_{i}")
+
+
 NAV_PAGES = [
+    "Quick Mode",
     "Campaign & Auto-Clipper",
     "Manual Clipper (Start → End)",
     "Brand Kit & Settings",
@@ -7256,6 +7385,7 @@ NAV_PAGES = [
     "Saved Work",
 ]
 NAV_ICONS = {
+    "Quick Mode": "⚡",
     "Campaign & Auto-Clipper": "🚀",
     "Manual Clipper (Start → End)": "✂️",
     "Brand Kit & Settings": "🎨",
@@ -7263,6 +7393,7 @@ NAV_ICONS = {
     "Saved Work": "📁",
 }
 NAV_SHORT = {
+    "Quick Mode": "Quick",
     "Campaign & Auto-Clipper": "Auto-Clip",
     "Manual Clipper (Start → End)": "Manual Clip",
     "Brand Kit & Settings": "Brand & Look",
@@ -7478,6 +7609,7 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
     return upd, "Done · " + " · ".join(bits)
 
 
+@ui_fragment
 def render_caption_editor() -> None:
     ss = st.session_state
     st.subheader("Stage 7 · Hook & Subtitle Editor (change it after the clip is made)")
@@ -7801,6 +7933,7 @@ def _job_defaults() -> dict:
         "voiceover_audio_path": None, "voiceover_audio_name": None, "voiceover_script_text": "",
         "caption_instructions": "", "custom_hook_fallback": "", "force_custom_hook": False,
         "pending_hook_banner_scope": None, "drive_parts": [], "cap_opt_msgs": [],
+        "hook_by_source": {}, "text_owner_id": None,
     }
 
 
@@ -9018,6 +9151,43 @@ st.markdown(f"""<div class="hero">
 <div class="trust"><span>📱 iPhone</span><span>🤖 Android</span><span>🍎 Mac</span><span>🪟 Windows</span><span>✔ No sign-up needed</span></div>
 </div>""", unsafe_allow_html=True)
 inject_app_meta()
+# ----------------------------- NO STALE ON-SCREEN TEXT -----------------------------
+_CLIP_TEXT_KEY_RE = re.compile(
+    r"^(?:clip_srt_upload_|clip_cap_kind_|yt_area_|ig_area_|fb_area_|x_area_|apply_clip_srt_|watch_|(?:ce|pro)_[a-z_]+?_)(\d+)(?:_|$)")
+
+
+def sync_on_screen_text() -> None:
+    """Call once per run, BEFORE any widget. Each video keeps its own hook; each clip slot gets fresh boxes."""
+    ss = st.session_state
+    # re-assigning keeps Streamlit from dropping your hook on pages where the box is not shown
+    ss["custom_hook_fallback"] = str(ss.get("custom_hook_fallback") or "")
+
+    slots = list(ss.get("source_videos") or [])
+    idx = int(ss.get("active_video_idx", 0) or 0)
+    now = slots[max(0, min(len(slots) - 1, idx))].get("id") if slots else None
+    before = ss.get("text_owner_id")
+    saved = dict(ss.get("hook_by_source") or {})
+    if now != before:
+        if before is not None:
+            saved[before] = ss["custom_hook_fallback"]
+            ss["custom_hook_fallback"] = saved.get(now, "")
+        ss["text_owner_id"] = now
+    live = {v.get("id") for v in slots}
+    ss["hook_by_source"] = {k: v for k, v in saved.items() if k in live}
+
+    paths = [str(c.get("path")) for c in ss.get("clips") or []]
+    old = ss.get("clip_text_sig") or []
+    changed = {i for i, p in enumerate(old) if i >= len(paths) or paths[i] != p}
+    if changed:
+        for k in list(ss.keys()):
+            m = _CLIP_TEXT_KEY_RE.match(str(k))
+            if m and int(m.group(1)) in changed:
+                del ss[k]
+    ss["clip_text_sig"] = paths
+
+
+sync_on_screen_text()
+
 page = st.radio("Navigation", NAV_PAGES, horizontal=True, label_visibility="collapsed", key="nav_page_radio", format_func=_nav_label)
 
 if not ffmpeg_ready():
@@ -9092,6 +9262,11 @@ with st.sidebar:
         clear_rendered_clips_only()
         st.rerun()
 
+    if st.button("🧹 Clean temporary files", width="stretch", key="clean_temp_btn",
+                 help="Removes leftover render scraps older than 10 minutes. Your videos and clips stay."):
+        n_tmp, mb_tmp = clean_temp_files()
+        st.success(f"Removed {n_tmp} file(s), {mb_tmp} MB.")
+
     wipe_confirm = st.checkbox("Confirm full session wipe (deletes uploaded videos & clips)", key="confirm_wipe_ws")
     if st.button("🗑️ Wipe Entire Session", width="stretch", disabled=not wipe_confirm, key="clear_cur_ws_btn"):
         clear_workspace_data(st.session_state["workspace_key"], reset_session=True)
@@ -9106,7 +9281,10 @@ with st.sidebar:
 
 
 # ----------------------------- PAGE 1: CAMPAIGN & AUTO-CLIPPER --------
-if page == "Campaign & Auto-Clipper":
+if page == "Quick Mode":
+    render_quick_mode()
+
+elif page == "Campaign & Auto-Clipper":
     if not slots_now and not st.session_state.get("clips"):
         render_landing()
     _steps = [
@@ -9895,16 +10073,10 @@ elif page == "Manual Clipper (Start → End)":
             ed_hook_on = st.checkbox("🪝 Add a hook banner to this clip", value=hook_wanted(),
                                      key=f"ed_hook_on_{int(hook_wanted())}")
             hook_line = st.text_input(
-                "Top hook banner text",
-                value=pick_good_hook(
-                    spoken_ed,
-                    brief=str(st.session_state.brief or ""),
-                    analysis=st.session_state.brief_analysis,
-                    clip_index=len(st.session_state.clips),
-                    custom_hook=str(st.session_state.get("custom_hook_fallback") or ""),
-                    force_custom=bool(st.session_state.get("force_custom_hook", False)),
-                ),
-                key="ed_hook_line",
+                "Your hook for this clip (leave blank for no hook)",
+                value=str(st.session_state.get("custom_hook_fallback") or ""),
+                max_chars=64,
+                key=f"ed_hook_line_{st.session_state.get('text_owner_id')}",
                 disabled=not ed_hook_on,
             )
             hook_dur_opt = st.selectbox("Top hook duration", ["3s Hook (first 3 seconds)", "8s Banner", "Full Clip Banner"], key="ed_hook_dur",
