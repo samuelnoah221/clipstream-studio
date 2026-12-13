@@ -4824,6 +4824,8 @@ def stamp_logo_onto_existing_clip(
         return clip_rec, "Skipped (clip video file not found)."
     if not logo_file_path or not Path(logo_file_path).exists():
         return clip_rec, "Skipped (logo file not found)."
+    if clip_has_logo(clip_rec):
+        return clip_rec, "Skipped (this clip already has a logo)."
     if not ffmpeg_ready():
         return clip_rec, "Skipped (FFmpeg not available)."
     try:
@@ -5532,20 +5534,11 @@ def render_stage7_music() -> None:
     msgs: list[str] = []
     with b1:
         if st.button("🎵 Add / replace track on selected", type="primary", width="stretch", key="s7_add_btn"):
-            with st.spinner("Adding track (video is copied, only audio is rebuilt)..."):
-                for i in idxs:
-                    ss["clips"][i], msg = apply_music_to_clip(ss["clips"][i])
-                    msgs.append(f"Clip {i + 1}: {msg}")
-            save_workspace_state(checkpoint_label="music_added")
-            ss["music_msgs"] = msgs
+            run_clip_batch(idxs, lambda c, _i: apply_music_to_clip(c), "Adding track", "music_added")
             st.rerun()
     with b2:
         if st.button("↩ Remove track from selected", width="stretch", key="s7_rm_btn"):
-            for i in idxs:
-                ss["clips"][i], msg = remove_music_from_clip(ss["clips"][i])
-                msgs.append(f"Clip {i + 1}: {msg}")
-            save_workspace_state(checkpoint_label="music_removed")
-            ss["music_msgs"] = msgs
+            run_clip_batch(idxs, lambda c, _i: remove_music_from_clip(c), "Removing track", "music_removed")
             st.rerun()
 # ===================== END BACKGROUND TRACK (MUSIC) =====================
 
@@ -6315,13 +6308,8 @@ def render_qa_panel() -> None:
         plat = st.radio("Check for", ["Instagram", "X (Twitter)"], horizontal=True, key="qa_platform")
         st.caption("Audio quality itself still needs one listen: voice clear, music under it.")
         if st.button("💧 Stamp the text watermark on all clips that do not have it", key="qa_stamp_wm", width="stretch"):
-            msgs = []
-            with st.spinner("Adding watermark (high-quality re-encode)..."):
-                for i in range(len(ss["clips"])):
-                    ss["clips"][i], m = stamp_text_watermark_onto_clip(ss["clips"][i])
-                    msgs.append(f"Clip {i + 1}: {m}")
-            save_workspace_state(checkpoint_label="text_watermark_stamped")
-            ss["wm_stamp_msgs"] = msgs
+            run_clip_batch(range(len(ss["clips"])), lambda c, _i: stamp_text_watermark_onto_clip(c),
+                           "Text watermark", "text_watermark_stamped")
             st.rerun()
         icon = {"ok": "✅", "warn": "⚠️", "info": "ℹ️"}
         for i, cl in enumerate(clips):
@@ -6762,17 +6750,13 @@ def render_pro_editor() -> None:
     all_clips = st.checkbox("Apply to ALL clips (same settings)", key=f"pro_all_{kk}")
     if st.button("✅ Apply edits", type="primary", width="stretch", key=f"pro_apply_{kk}"):
         targets = list(range(len(clips))) if all_clips else [int(idx)]
-        msgs = []
-        with st.spinner(f"Editing {len(targets)} clip(s)..."):
-            for ti in targets:
-                oo = dict(o)
-                if all_clips:
-                    oo["trim_start"], oo["trim_end"] = 0.0, 0.0
-                rec, msg = pro_edit_clip(ss["clips"][ti], oo)
-                ss["clips"][ti] = rec
-                msgs.append(f"Clip {ti + 1}: {msg}")
-        save_workspace_state(checkpoint_label="pro_edit")
-        st.success(" · ".join(msgs))
+        def edit(clip, _i):
+            oo = dict(o)
+            if all_clips:
+                oo["trim_start"], oo["trim_end"] = 0.0, 0.0
+            return pro_edit_clip(clip, oo)
+
+        run_clip_batch(targets, edit, "Pro edits", "pro_edit")
         st.rerun()
 
 
@@ -7096,23 +7080,15 @@ def _cb_sound_change(idx: int, mute: bool, apply_all: bool) -> None:
     ss = st.session_state
     clips = ss.get("clips") or []
     targets = list(range(len(clips))) if apply_all else [idx]
-    notes: list[str] = []
-    for t in targets:
-        if not (0 <= t < len(clips)):
-            continue
-        state = clip_sound_state(clips[t])
-        if mute and state in ("muted", "muted_locked", "none"):
-            continue
-        if not mute and state != "muted":
-            continue
-        rec, msg = (mute_clip_audio if mute else unmute_clip_audio)(clips[t])
-        clips[t] = rec
-        notes.append(f"Clip {t + 1}: {msg}")
-    ss["sound_note"] = " · ".join(notes) or "Nothing to change."
-    try:
-        save_workspace_state(checkpoint_label="post_mute" if mute else "post_unmute")
-    except Exception:
-        pass
+    def change(clip, _i):
+        state = clip_sound_state(clip)
+        if (mute and state in ("muted", "muted_locked", "none")) or (not mute and state != "muted"):
+            return clip, "Nothing to change."
+        return (mute_clip_audio if mute else unmute_clip_audio)(clip)
+
+    report = run_clip_batch(targets, change, "Sound", "post_mute" if mute else "post_unmute", show_progress=False)
+    ss.pop("batch_report", None)
+    ss["sound_note"] = " · ".join(report["failed"] + report["done"]) or "Nothing to change."
 
 
 def render_clip_sound_controls(idx: int, key_prefix: str) -> None:
@@ -7297,7 +7273,8 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
             meta = {**cand, "mode": "Quick Mode", "moments": moments, "start": start,
                     "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": SMART_FIT,
                     "logo_watermark_mode": wm_mode, "muted": mute, "hook": hook, "hook_enabled": bool(hook),
-                    "subtitles_burned_en": False}
+                    "subtitles_burned_en": False,
+                    "logo_burned": bool(ss.get("logo_path") and Path(ss["logo_path"]).exists())}
             pack = rules_finish_copy(empty_copy_pack())
             meta["rules"] = rules_snapshot(meta)
             rec = {"name": f"Quick clip {number} (9:16)", "path": str(out), "clean_path": str(clean),
@@ -7486,14 +7463,75 @@ def _auto_cues_for_clip_raw(cl: dict, dur: float, w: int, h: int) -> list[tuple]
     try:
         if moments:
             return build_stitched_caption_cues(
-                transcript=st.session_state.get("transcript"), moments=moments, max_chars=wrap,
+                transcript=transcript_for_clip(cl), moments=moments, max_chars=wrap,
                 fallback_text=fallback, clip_duration=dur, transcripts=all_transcripts())
         start = float(cl.get("start", 0.0) or 0.0) + float(meta.get("source_offset", 0.0) or 0.0)
         return build_caption_cues(
-            transcript=st.session_state.get("transcript"), start=start, end=start + dur,
+            transcript=transcript_for_clip(cl), start=start, end=start + dur,
             fallback_text=fallback, max_chars=wrap)
     except Exception:
         return []
+
+
+# ----------------------------- BATCH ENGINE (one failure never stops the rest) ----
+def run_clip_batch(indices, action, label: str, checkpoint: str, show_progress: bool = True) -> dict:
+    """Run action(clip, index) -> (record, message) on each clip, saving after every change."""
+    ss = st.session_state
+    indices = [i for i in indices if 0 <= i < len(ss.get("clips") or [])]
+    report = {"label": label, "done": [], "unchanged": [], "failed": []}
+    bar = st.progress(0.0, text=f"{label}...") if show_progress and indices else None
+    for n, i in enumerate(indices, start=1):
+        clip = ss["clips"][i]
+        try:
+            rec, msg = action(clip, i)
+            if rec is clip:
+                report["unchanged"].append(f"Clip {i + 1}: {msg}")
+            else:
+                ss["clips"][i] = rec
+                report["done"].append(f"Clip {i + 1}: {msg}")
+                save_workspace_state(checkpoint_label=checkpoint)
+        except Exception as exc:
+            report["failed"].append(f"Clip {i + 1}: {str(exc)[-500:]}")
+        finally:
+            gc.collect()
+        if bar:
+            bar.progress(n / len(indices), text=f"{label}: {n}/{len(indices)}")
+    ss["batch_report"] = report
+    return report
+
+
+def show_batch_report() -> None:
+    report = st.session_state.pop("batch_report", None)
+    if not report:
+        return
+    done, same, failed = report["done"], report["unchanged"], report["failed"]
+    summary = f"{report['label']}: {len(done)} updated, {len(same)} not changed, {len(failed)} failed."
+    (st.warning if failed or not done else st.success)(summary)
+    for line in failed:
+        st.error(line)
+    if done or same:
+        with st.expander("Details"):
+            for line in done + same:
+                st.caption(line)
+
+
+def transcript_for_clip(cl: dict) -> dict | None:
+    """Transcript of the video this clip came from, never just whichever video is selected."""
+    ss = st.session_state
+    slots = list(ss.get("source_videos") or [])
+    name = (cl.get("meta") or {}).get("source_video_name")
+    hits = [i for i, v in enumerate(slots) if v.get("name") == name]
+    if len(hits) == 1:
+        i = hits[0]
+        active = int(ss.get("active_video_idx", 0) or 0)
+        return (ss.get("transcript") or slots[i].get("transcript")) if i == active else slots[i].get("transcript")
+    # unknown source: only safe to assume when there is nothing to mix it up with
+    return ss.get("transcript") if len(slots) <= 1 else None
+
+
+def clip_has_logo(cl: dict) -> bool:
+    meta = cl.get("meta") or {}
+    return any(meta.get(k) for k in ("logo_burned", "logo_applied", "logo_applied_post_render"))
 
 
 def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: list[tuple] | None,
@@ -7598,6 +7636,7 @@ def compose_clip_from_base(cl: dict, hook_text: str, hook_seconds: float, cues: 
         meta.pop("wm_text", None)
     meta["subtitles_burned_en"] = bool(cues)
     meta["logo_applied_post_render"] = bool(has_logo)
+    meta["logo_burned"] = meta["logo_applied"] = bool(has_logo)
     meta.pop("pro_edits", None)
     upd["meta"] = meta
     upd.pop("pro_orig_path", None)
@@ -7643,23 +7682,16 @@ def render_caption_editor() -> None:
     hook_secs_default = 8.0
 
     def _run(hook_text: str, hook_secs: float, cues, logo_on: bool, vo_on: bool, targets: list[int], wm_on=None) -> None:
-        msgs = []
-        with st.spinner(f"Rebuilding {len(targets)} clip(s)..."):
-            for ti in targets:
-                tcl = ss["clips"][ti]
-                tcues = cues
-                if callable(cues):
-                    try:
-                        ti_info = probe_video(tcl.get("clean_path") if tcl.get("clean_path") and Path(tcl["clean_path"]).exists() else tcl["path"])
-                        tcues = cues(tcl, float(ti_info.get("duration") or 10.0), int(ti_info.get("width") or 720), int(ti_info.get("height") or 1280))
-                    except Exception:
-                        tcues = []
-                rec, msg = compose_clip_from_base(tcl, hook_text if hook_text != "__CURRENT__" else str((tcl.get("meta") or {}).get("hook") or ""),
-                                                  hook_secs, tcues, logo_on, vo_on, wm_on)
-                ss["clips"][ti] = rec
-                msgs.append(f"Clip {ti + 1}: {msg}")
-        save_workspace_state(checkpoint_label="caption_editor")
-        st.success(" · ".join(msgs))
+        def rebuild(tcl, _i):
+            tcues = cues
+            if callable(cues):
+                base = tcl.get("clean_path") if tcl.get("clean_path") and Path(tcl["clean_path"]).exists() else tcl["path"]
+                inf = probe_video(base)
+                tcues = cues(tcl, float(inf.get("duration") or 10.0), int(inf.get("width") or 720), int(inf.get("height") or 1280))
+            text = str((tcl.get("meta") or {}).get("hook") or "") if hook_text == "__CURRENT__" else hook_text
+            return compose_clip_from_base(tcl, text, hook_secs, tcues, logo_on, vo_on, wm_on)
+
+        run_clip_batch(targets, rebuild, "Hook and subtitle changes", "caption_editor")
         st.rerun()
 
     st.markdown("**Quick fixes**")
@@ -9200,6 +9232,7 @@ if 0 <= avail_mb_now < 300:
 slots_now: list[dict] = list(st.session_state.get("source_videos") or [])
 
 render_new_job_panel()
+show_batch_report()
 
 with st.sidebar:
     st.title("STUDIO")
@@ -9837,54 +9870,54 @@ elif page == "Campaign & Auto-Clipper":
                 moments = cand.get("moments") or []
                 if not moments:
                     continue
-                clip_num_global = len(st.session_state.clips) + len(rendered_now) + 1
+                clip_num_global = len(st.session_state.clips) + 1
                 base_stem = f"{safe_name(cand.get('title', f'Mix_Stitch_{clip_num_global}'))}_stitch{clip_num_global}_{uuid.uuid4().hex[:4]}"
                 out_file = ws_dir / f"{base_stem}.mp4"
                 srt_file = ws_dir / f"{base_stem}.srt"
 
-                stitched_sec = round(sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments), 1)
-                all_spoken = normalize_english_subtitle_text(" ".join(
-                    m.get("text") or transcript_slice(transcripts_map.get(m.get("source")), float(m["start"]), float(m["end"]))
-                    for m in moments
-                ))
-                use_subs_now = bool(cand.get("subs_on", subs_wanted()))
-                hook_on_now = bool(cand.get("hook_on", hook_wanted()))
-                raw_cand_hook = (st.session_state.get(cand_hook_key(cand, idx)) or cand.get("hook") or "").strip()
-                if st.session_state.get("force_custom_hook") and (st.session_state.get("custom_hook_fallback") or "").strip():
-                    raw_cand_hook = st.session_state.get("custom_hook_fallback", "").strip()
-                final_hook = normalize_english_subtitle_text(raw_cand_hook) or pick_good_hook(
-                    all_spoken,
-                    brief=str(st.session_state.brief or ""),
-                    analysis=st.session_state.brief_analysis,
-                    clip_index=clip_num_global - 1,
-                    custom_hook=str(st.session_state.get("custom_hook_fallback") or ""),
-                    force_custom=bool(st.session_state.get("force_custom_hook", False)),
-                )
-                if not hook_on_now:
-                    final_hook = ""
-                rules_begin_clip()
-                final_hook = rules_localize_hook(final_hook)
-
-                wrap_chars = 26 if default_asp in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
-                if not use_subs_now:
-                    cues = []
-                elif st.session_state.get("full_srt_cues"):
-                    cues = srt_cues_for_stitched_clip(
-                        st.session_state.full_srt_cues, moments, max_chars=wrap_chars,
-                        active_path=st.session_state.source_video,
-                    )
-                else:
-                    cues = build_stitched_caption_cues(
-                        transcript=st.session_state.transcript,
-                        moments=moments,
-                        max_chars=wrap_chars,
-                        fallback_text=all_spoken or final_hook or str(cand.get("title") or ""),
-                        clip_duration=stitched_sec,
-                        transcripts=transcripts_map,
-                    )
-                cues = rules_localize_cues(cues, wrap_chars)
-
                 try:
+                    stitched_sec = round(sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments), 1)
+                    all_spoken = normalize_english_subtitle_text(" ".join(
+                        m.get("text") or transcript_slice(transcripts_map.get(m.get("source")), float(m["start"]), float(m["end"]))
+                        for m in moments
+                    ))
+                    use_subs_now = bool(cand.get("subs_on", subs_wanted()))
+                    hook_on_now = bool(cand.get("hook_on", hook_wanted()))
+                    raw_cand_hook = (st.session_state.get(cand_hook_key(cand, idx)) or cand.get("hook") or "").strip()
+                    if st.session_state.get("force_custom_hook") and (st.session_state.get("custom_hook_fallback") or "").strip():
+                        raw_cand_hook = st.session_state.get("custom_hook_fallback", "").strip()
+                    final_hook = normalize_english_subtitle_text(raw_cand_hook) or pick_good_hook(
+                        all_spoken,
+                        brief=str(st.session_state.brief or ""),
+                        analysis=st.session_state.brief_analysis,
+                        clip_index=clip_num_global - 1,
+                        custom_hook=str(st.session_state.get("custom_hook_fallback") or ""),
+                        force_custom=bool(st.session_state.get("force_custom_hook", False)),
+                    )
+                    if not hook_on_now:
+                        final_hook = ""
+                    rules_begin_clip()
+                    final_hook = rules_localize_hook(final_hook)
+
+                    wrap_chars = 26 if default_asp in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
+                    if not use_subs_now:
+                        cues = []
+                    elif st.session_state.get("full_srt_cues"):
+                        cues = srt_cues_for_stitched_clip(
+                            st.session_state.full_srt_cues, moments, max_chars=wrap_chars,
+                            active_path=st.session_state.source_video,
+                        )
+                    else:
+                        cues = build_stitched_caption_cues(
+                            transcript=st.session_state.transcript,
+                            moments=moments,
+                            max_chars=wrap_chars,
+                            fallback_text=all_spoken or final_hook or str(cand.get("title") or ""),
+                            clip_duration=stitched_sec,
+                            transcripts=transcripts_map,
+                        )
+                    cues = rules_localize_cues(cues, wrap_chars)
+
                     def _on_stage_msg(msg: str, c_idx: int = clip_num_global):
                         elapsed = time.time() - t0
                         status_slot.caption(f"Clip {c_idx}/{len(cands)} · {msg} ({elapsed:.1f}s elapsed)")
@@ -9940,6 +9973,7 @@ elif page == "Campaign & Auto-Clipper":
                         "logo_watermark_mode": wm_mode_now,
                         "muted": bool(st.session_state.get("mute_original_audio", False)),
                         "subtitles_burned_en": bool(use_subs_now and saved_srt),
+                        "logo_burned": bool(st.session_state.logo_path and Path(st.session_state.logo_path).exists()),
                         "hook": final_hook,
                         "hook_enabled": bool(final_hook),
                         "transcript_excerpt": all_spoken,
@@ -9984,6 +10018,8 @@ elif page == "Campaign & Auto-Clipper":
                     if _mus_msg:
                         tally_msgs.append(f"Clip {clip_num_global}: {_mus_msg}")
                     rendered_now.append(rec)
+                    st.session_state.clips.append(rec)
+                    save_workspace_state(checkpoint_label="section3_clip")
                 except Exception as clip_exc:
                     out_file.unlink(missing_ok=True)
                     failed_msgs.append(f"Clip {clip_num_global}: {clip_exc}")
@@ -9995,7 +10031,6 @@ elif page == "Campaign & Auto-Clipper":
 
             status_slot.empty()
             if rendered_now:
-                st.session_state.clips.extend(rendered_now)
                 refresh_auto_candidates("replan")
                 sync_legacy_keys_to_active_video()
                 save_workspace_state(checkpoint_label="section3_rendered")
@@ -10117,12 +10152,7 @@ elif page == "Manual Clipper (Start → End)":
                             float(end) + float(src_offset_ed),
                         )
                     )
-                    final_hook = (normalize_english_subtitle_text((hook_line or "").strip()) or pick_good_hook(
-                        spoken_now,
-                        brief=str(st.session_state.brief or ""),
-                        analysis=st.session_state.brief_analysis,
-                        clip_index=clip_idx - 1,
-                    )) if ed_hook_on else ""
+                    final_hook = normalize_english_subtitle_text((hook_line or "").strip()) if ed_hook_on else ""
                     wrap_chars = 26 if aspect in {"9:16 Vertical", "4:5 Portrait", "1:1 Square"} else 36
                     cues = []
                     if add_sub:
@@ -10191,6 +10221,7 @@ elif page == "Manual Clipper (Start → End)":
                         "logo_watermark_mode": wm_mode_ed if add_logo else "None",
                         "muted": bool(mute_ed),
                         "subtitles_burned_en": bool(add_sub and saved_srt),
+                        "logo_burned": bool(add_logo and st.session_state.logo_path and Path(st.session_state.logo_path).exists()),
                         "hook": final_hook,
                         "hook_enabled": bool(final_hook),
                         "transcript_excerpt": spoken_now,
@@ -10383,34 +10414,29 @@ if page == "Videos Extracted":
                 batch_cap_style = st.selectbox("Caption kind", CAPTION_STYLES, key="sec4_batch_caption_style")
             with sec4_gen_col:
                 if st.button(f"✨ Generate '{batch_cap_style}' Captions for All Clips", key="gen_all_short_captions_btn", width="stretch"):
-                    with st.spinner(f"Generating {batch_cap_style} captions for all clips..."):
-                        for i, cl in enumerate(st.session_state.clips):
-                            c_meta = cl.get("meta") or {"title": cl["name"], "start": cl["start"], "end": cl["end"]}
-                            t_seg = c_meta.get("transcript_excerpt") or transcript_slice(st.session_state.transcript, cl["start"], cl["end"])
-                            pack = generate_multi_platform_copy(
-                                brief=str(st.session_state.brief or ""),
-                                analysis=st.session_state.brief_analysis,
-                                clip_info=c_meta,
-                                transcript_text=t_seg,
-                                custom_instructions=str(st.session_state.caption_instructions or ""),
-                                clip_index=i,
-                                caption_style=batch_cap_style,
-                            )
-                            st.session_state.clips[i].update(pack)
-                    save_workspace_state(checkpoint_label="batch_captions")
-                    st.success(f"Generated {batch_cap_style} captions for all clips.")
+                    def write_copy(cl, i):
+                        c_meta = cl.get("meta") or {"title": cl["name"], "start": cl["start"], "end": cl["end"]}
+                        offset = float(c_meta.get("source_offset", 0.0) or 0.0)
+                        t_seg = c_meta.get("transcript_excerpt") or transcript_slice(
+                            transcript_for_clip(cl), float(cl["start"]) + offset, float(cl["end"]) + offset)
+                        pack = generate_multi_platform_copy(
+                            brief=str(st.session_state.brief or ""), analysis=st.session_state.brief_analysis,
+                            clip_info=c_meta, transcript_text=t_seg,
+                            custom_instructions=str(st.session_state.caption_instructions or ""),
+                            clip_index=i, caption_style=batch_cap_style)
+                        return {**cl, **pack}, "captions written"
+
+                    run_clip_batch(range(len(st.session_state.clips)), write_copy, "Captions", "batch_captions")
+                    st.rerun()
             with sec4_logo_btn_col:
                 has_saved_logo = bool(st.session_state.get("logo_path") and Path(st.session_state["logo_path"]).exists())
                 if st.button("🏷️ Stamp Logo on All Clips", disabled=not has_saved_logo, key="stamp_logo_all_btn", width="stretch"):
-                    with st.spinner("Stamping uploaded logo onto extracted clips..."):
-                        for i, cl in enumerate(st.session_state.clips):
-                            st.session_state.clips[i], _ = stamp_logo_onto_existing_clip(
-                                cl,
-                                st.session_state["logo_path"],
-                                watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)"),
-                            )
-                    save_workspace_state(checkpoint_label="logo_stamped_all")
-                    st.success("Stamped logo onto extracted clips.")
+                    run_clip_batch(
+                        range(len(st.session_state.clips)),
+                        lambda c, _i: stamp_logo_onto_existing_clip(
+                            c, st.session_state["logo_path"],
+                            watermark_mode=st.session_state.get("logo_watermark_mode", "Standard Corner (Subtle)")),
+                        "Logo", "logo_stamped_all")
                     st.rerun()
             with sec4_zip_col:
                 short_zip_items = []
@@ -10597,24 +10623,17 @@ if page == "Videos Extracted":
 
             if burn_now_clicked:
                 indices = list(range(len(st.session_state.clips))) if s5_target == "All Extracted Clips" else [int(s5_target.split(":")[0].replace("Clip", "").strip()) - 1]
-                status_msgs: list[str] = []
-                with st.spinner("Burning English subtitles into selected clip(s)..."):
-                    for i_clip in indices:
-                        if 0 <= i_clip < len(st.session_state.clips):
-                            selected_clip = st.session_state.clips[i_clip]
-                            external_srt = selected_clip.get("external_srt_path")
-                            supplied = parse_srt_file(external_srt) if external_srt and Path(external_srt).exists() else None
-                            updated_rec, msg = burn_subtitles_into_clip(
-                                clip_rec=selected_clip,
-                                transcript=st.session_state.transcript,
-                                caption_font_size=int(s5_font_sz),
-                                subtitle_accent_colour=st.session_state.get("subtitle_accent_colour", "Creator Yellow"),
-                                supplied_cues=supplied,
-                            )
-                            st.session_state.clips[i_clip] = updated_rec
-                            status_msgs.append(f"Clip {i_clip+1}: {msg}")
-                save_workspace_state(checkpoint_label="subtitles_burned")
-                st.success(" · ".join(status_msgs))
+                def burn(clip, _i):
+                    ext = clip.get("external_srt_path")
+                    supplied = parse_srt_file(ext) if ext and Path(ext).exists() else None
+                    return burn_subtitles_into_clip(
+                        clip_rec=clip, transcript=transcript_for_clip(clip), caption_font_size=int(s5_font_sz),
+                        subtitle_accent_colour=st.session_state.get("subtitle_accent_colour", "Creator Yellow"),
+                        supplied_cues=supplied)
+
+                run_clip_batch(indices, burn, "Subtitle burn-in", "subtitles_burned")
+                st.rerun()
+
         else:
             st.caption("Generate or manually render a clip first, then burn English subtitles into your clip(s) here.")
 
