@@ -302,8 +302,10 @@ def style_val(key: str):
 
 def hook_metrics(out_w: int, out_h: int, n_lines: int = 2) -> tuple[int, int, int, int]:
     """(font px, line step, top y, bottom y) of the hook banner for the current hook settings."""
-    scale = max(0.75, min(2.0, float(out_h) / 1280.0))
-    px = max(18, min(90, int(round(int(style_val("hook_font_size")) * scale))))
+    short_side = max(2, min(int(out_w), int(out_h)))
+    scale = short_side / 720.0
+    # grows with the frame (720p to 4K) and never drops below a phone-readable 5% of the width
+    px = max(int(short_side * 0.05), int(round(int(style_val("hook_font_size")) * scale)))
     step = int(px * 1.32)
     block = step * max(1, int(n_lines))
     pos = str(style_val("hook_position"))
@@ -312,7 +314,7 @@ def hook_metrics(out_w: int, out_h: int, n_lines: int = 2) -> tuple[int, int, in
     elif pos.startswith("Upper"):
         top = int(out_h * 0.20)
     else:
-        top = max(28, int(out_h * 0.06))
+        top = int(out_h * (0.11 if out_h > out_w else 0.06))   # clear of the app bar on phones
     return px, step, top, top + block
 
 
@@ -4159,6 +4161,58 @@ def _gather_sources() -> list[dict]:
     return out
 
 
+def sentence_spans(transcript: dict | None) -> list[tuple[float, float]]:
+    """(start, end) of each spoken sentence. Falls back to speech segments if there is no punctuation."""
+    segs = [g for g in ((transcript or {}).get("segments") or []) if isinstance(g, dict) and str(g.get("text") or "").strip()]
+    spans, opened = [], None
+    for g in segs:
+        opened = float(g.get("start") or 0.0) if opened is None else opened
+        if re.search(r"[.?!…][\"'”’)]*\s*$", str(g["text"])):
+            spans.append((opened, float(g.get("end") or opened)))
+            opened = None
+    if len(spans) < 2:
+        spans = [(float(g.get("start") or 0.0), float(g.get("end") or 0.0)) for g in segs]
+    return spans
+
+
+def snap_to_sentences(start: float, end: float, transcript: dict | None, duration: float) -> tuple[float, float]:
+    """Move a cut so it begins where a sentence begins and ends where one ends."""
+    spans = sentence_spans(transcript)
+    if not spans:
+        return start, end
+    starts = [a for a, _ in spans if abs(a - start) <= 5.0]
+    new_start = min(starts, key=lambda a: abs(a - start)) if starts else start
+    ends = [b for _, b in spans if abs(b - end) <= 8.0 and b - new_start >= 3.0]
+    new_end = min(ends, key=lambda b: abs(b - end)) if ends else end
+    # a little air on both sides, without reaching into the neighbouring sentence
+    if starts:
+        prev_end = max((b for _, b in spans if b <= new_start), default=0.0)
+        new_start = max(prev_end, new_start - 0.12)
+    if ends:
+        next_start = min((a for a, _ in spans if a >= new_end), default=duration or new_end + 0.25)
+        new_end = min(next_start, new_end + 0.25)
+    if duration > 0:
+        new_end = min(new_end, duration)
+    return round(max(0.0, new_start), 2), round(new_end, 2)
+
+
+def snap_candidates_to_sentences(cands: list[dict], sources: list[dict]) -> int:
+    """Apply sentence snapping to every moment of every candidate. Returns moments that had no transcript."""
+    by_path = {s["path"]: s for s in sources}
+    missing = 0
+    for c in cands:
+        for m in c.get("moments") or []:
+            src = by_path.get(m.get("source")) or {}
+            tr = src.get("transcript")
+            if not (tr or {}).get("segments"):
+                missing += 1
+                continue
+            a, b = snap_to_sentences(float(m["start"]), float(m["end"]), tr, float(src.get("duration") or 0.0))
+            m["start"], m["end"] = a, b
+            m["text"] = normalize_english_subtitle_text(transcript_slice(tr, a, b))
+    return missing
+
+
 def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
     """Single entry point for (re)generating mixed peak-moment candidates.
 
@@ -4176,6 +4230,7 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
     elif mode == "replan":
         ss["mix_offered_windows"] = {}
 
+    ensure_transcripts()   # word timing is needed to cut on whole sentences, even with subtitles off
     with st.spinner("Scanning every loaded video (audio + motion + speech) for peak moments..."):
         sources = _gather_sources()
     if not sources:
@@ -4209,6 +4264,9 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
         moments_per_clip=mpc,
         order_mode=str(ss.get("moment_order") or ""),
     )
+    if snap_candidates_to_sentences(cands, sources):
+        st.warning("No transcript for some footage, so clips may start or end mid-sentence. "
+                   "Set OPENAI_API_KEY, or choose exact times in the Manual Clipper.")
     plan_key = _plan_key()
     new_offered = {k: list(v) for k, v in offered.items()}
     for c in cands:
