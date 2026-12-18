@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import functools
 import gc
 import html
@@ -126,6 +127,25 @@ textarea,input{border-radius:10px!important}
   h2,h3{font-size:1.25rem}
 }
 @media (hover:none){.stButton>button:hover,.stDownloadButton>button:hover{transform:none;box-shadow:none}}
+/* ===== v4 dashboard: footage map, candidate cards, badges ===== */
+.fm-wrap{background:linear-gradient(160deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:4px 0 10px 0}
+.fm-row{margin:6px 0 10px 0}.fm-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:.84rem;margin-bottom:5px}
+.fm-head span{color:var(--mut)}
+.fm-track{position:relative;height:16px;border-radius:8px;background:#1b2440;overflow:hidden;border:1px solid #2b3658}
+.fm-track i{position:absolute;top:0;bottom:0;display:block}
+.fm-used{background:#f43f5e}.fm-seen{background:#f59e0b;opacity:.8}.fm-plan{background:#22d3a6}.fm-free{background:#1b2440;border:1px solid #2b3658}
+.fm-legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:.76rem;color:var(--mut);margin-top:4px}
+.fm-legend span{display:inline-flex;align-items:center;gap:6px}
+.fm-legend i{display:inline-block;width:12px;height:12px;border-radius:3px}
+.cs-badge{display:inline-block;border:1px solid #3a4670;background:rgba(255,255,255,.04);color:#d3d8ff;border-radius:999px;padding:3px 10px;font-size:.74rem;margin:2px 6px 6px 0}
+.cs-badge.ok{border-color:#1f6f5c;background:rgba(34,211,166,.10);color:#7ff0d0}
+.cs-badge.warn{border-color:#8a6a1f;background:rgba(245,158,11,.10);color:#ffd27a}
+.mrow{display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-top:1px solid rgba(255,255,255,.05)}
+.mrow:first-child{border-top:none}
+.mrow .mn{flex:0 0 24px;height:24px;border-radius:50%;background:#222c47;color:#c7ceff;font-weight:800;font-size:.76rem;display:flex;align-items:center;justify-content:center}
+.mrow code{background:#1b2440;color:#aab4ff;border-radius:6px;padding:1px 6px;font-size:.78rem}
+.mrow .said{color:var(--mut);font-size:.82rem;margin-top:2px;line-height:1.35}
+@media (max-width:768px){.fm-head{font-size:.78rem}.mrow .said{font-size:.78rem}.cs-badge{font-size:.7rem}}
 </style>
 """, unsafe_allow_html=True)
 
@@ -194,6 +214,7 @@ STATE_FIELDS = [
     "go_ahead_clips", "target_platform_choice", "desired_clip_seconds",
     "auto_clip_seconds", "used_clip_windows", "offered_clip_windows",
     "mix_used_windows", "mix_offered_windows", "mix_signatures", "mix_all_videos",
+    "allow_overlap_windows", "smart_cuts", "ledger_ignored_clips",
     "moments_per_clip", "moment_order", "hook_mode_choice",
     "hook_banner_scope", "custom_hook_fallback", "force_custom_hook",
     "burn_subtitles_chk_v2", "subtitle_language", "onscreen_caption_size",
@@ -379,9 +400,11 @@ STATE_FIELDS += list(STYLE_DEFAULTS.keys()) + ["custom_looks"]
 
 # ----------------------------- CORE HELPERS -----------------------------
 def run_cmd(args: list[str], timeout: int | None = 300) -> subprocess.CompletedProcess[str]:
-    if args and args[0] == "ffmpeg":
-        # cap encoder threads: small hosts run out of memory when FFmpeg uses every core
-        args = [*args[:-1], "-threads", "2", args[-1]]
+    if args and args[0] == "ffmpeg" and len(args) > 1:
+        # cap encoder threads: small hosts run out of memory when FFmpeg uses every core;
+        # -nostdin stops FFmpeg from ever waiting on the terminal (a hung render on a server)
+        flags = [f for f in ("-nostdin", "-hide_banner") if f not in args]
+        args = [args[0], *flags, *args[1:-1], "-threads", "2", args[-1]]
     try:
         return subprocess.run(
             args,
@@ -649,6 +672,9 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         "mix_used_windows": st.session_state.get("mix_used_windows", {}),
         "mix_offered_windows": st.session_state.get("mix_offered_windows", {}),
         "mix_signatures": list(st.session_state.get("mix_signatures") or [])[-300:],
+        "allow_overlap_windows": bool(st.session_state.get("allow_overlap_windows", False)),
+        "smart_cuts": bool(st.session_state.get("smart_cuts", True)),
+        "ledger_ignored_clips": list(st.session_state.get("ledger_ignored_clips") or []),
         "mix_all_videos": bool(st.session_state.get("mix_all_videos", True)),
         "moments_per_clip": int(st.session_state.get("moments_per_clip") or 0),
         "moment_order": st.session_state.get("moment_order", MOMENT_ORDERS[0]),
@@ -879,6 +905,14 @@ def apply_state_payload(data: dict) -> bool:
         if p and Path(p).exists():
             valid_clips.append(cl)
     st.session_state["clips"] = valid_clips
+    if not isinstance(st.session_state.get("ledger_ignored_clips"), list):
+        st.session_state["ledger_ignored_clips"] = []
+    st.session_state["allow_overlap_windows"] = bool(st.session_state.get("allow_overlap_windows", False))
+    st.session_state["smart_cuts"] = bool(st.session_state.get("smart_cuts", True))
+    try:
+        ledger_rebuild_from_clips()   # footage used by the restored clips stays used, even if the saved list is older
+    except Exception:
+        pass
     st.session_state["last_saved_at"] = f"{data.get('saved_at', 'Restored')} ({data.get('checkpoint_label', 'snapshot')})"
     return True
 
@@ -1107,6 +1141,7 @@ def clear_workspace_data(ws_key: str, reset_session: bool = True) -> None:
         st.session_state["mix_used_windows"] = {}
         st.session_state["mix_offered_windows"] = {}
         st.session_state["mix_signatures"] = []
+        st.session_state["ledger_ignored_clips"] = []
         st.session_state["source_video"] = None
         st.session_state["video_name"] = None
         st.session_state["video_info"] = None
@@ -1789,7 +1824,7 @@ def compute_motion_profile(video_path: str, duration: float = 0.0) -> list[float
     fps, w, h = 4, 48, 28
     frame_bytes = w * h
     cmd = [
-        "ffmpeg", "-v", "error", "-i", str(vp), "-an",
+        "ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-i", str(vp), "-an", "-sn",
         "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "rawvideo", "-",
     ]
     diffs: list[float] = []
@@ -1807,10 +1842,15 @@ def compute_motion_profile(video_path: str, duration: float = 0.0) -> list[float
                 break
             buf += chunk
             n_full = len(buf) // frame_bytes
-            for i in range(n_full):
-                frame = np.frombuffer(buf[i * frame_bytes:(i + 1) * frame_bytes], dtype=np.uint8).astype(np.float32)
-                diffs.append(0.0 if prev is None else float(np.mean(np.abs(frame - prev))))
-                prev = frame
+            if n_full:
+                block = np.frombuffer(buf[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, frame_bytes).astype(np.float32)
+                stacked = block if prev is None else np.vstack([prev[None, :], block])
+                step_diffs = np.abs(np.diff(stacked, axis=0)).mean(axis=1) if len(stacked) > 1 else np.zeros(0, dtype=np.float32)
+                if prev is None:
+                    diffs.append(0.0)
+                diffs.extend(step_diffs.tolist())
+                prev = block[-1].copy()
+                del block, stacked
             buf = buf[n_full * frame_bytes:]
             if time.time() - t0 > 240:
                 proc.kill()
@@ -1948,37 +1988,6 @@ def _source_scorer(src: dict, key_terms: list[str]):
     return score, seg_starts
 
 
-def _source_pool(src: dict, d: float, score_fn, seg_starts: list[float], rng: random.Random) -> list[tuple[float, float, float]]:
-    """All candidate windows of length d in one source, scored (with a little random noise)."""
-    dur = float(src["duration"])
-    lo_s = max(0.0, min(float(src.get("min_start") or 0.0), max(0.0, dur - 0.8)))   # original hook zone is off limits
-    d = max(0.5, min(float(d), dur - lo_s))
-    max_s = max(lo_s, dur - d)
-    if max_s <= lo_s + 0.05:
-        return [(round(lo_s, 1), _floor1(dur), score_fn(lo_s, dur) + rng.uniform(0.0, 0.3))]
-    step = max(0.5, d / 3.0, dur / 700.0)
-    t = lo_s + rng.uniform(0.0, step)
-    starts: list[float] = []
-    while t <= max_s + 1e-6:
-        starts.append(round(min(max_s, t), 1))
-        t += step
-    starts.extend([round(lo_s, 1), round(max_s, 1)])
-    starts = [max(lo_s, _snap_to_segment_start(s, seg_starts, max_s)) for s in starts]
-    pool: list[tuple[float, float, float]] = []
-    seen: set[float] = set()
-    for s in sorted(set(round(x, 1) for x in starts)):
-        if s in seen:
-            continue
-        seen.add(s)
-        e = _floor1(min(dur, s + d))
-        if e - s < min(d, 0.8) - 1e-6:
-            continue
-        pool.append((s, e, score_fn(s, e) + rng.uniform(0.0, 0.30)))
-    if not pool:
-        pool.append((round(lo_s, 1), _floor1(min(dur, lo_s + d)), 0.0))
-    return pool
-
-
 def _interleave(groups: list[list[dict]]) -> list[dict]:
     groups = [list(g) for g in groups if g]
     out: list[dict] = []
@@ -2023,130 +2032,759 @@ def _usable_total(sources: list[dict]) -> float:
     return sum(max(0.0, float(s["duration"]) - float(s.get("min_start") or 0.0)) for s in sources)
 
 
-def _build_mixed_moments(
-    sources: list[dict],
-    scorers: list,
-    target_s: float,
-    avoid: dict[str, list[list[float]]],
-    moments_per_clip: int,
-    order_mode: str,
-    allow_overlap: bool,
-    rng: random.Random,
-) -> tuple[list[dict], int]:
-    n_src = len(sources)
-    total_avail = _usable_total(sources)
-    target = round(max(1.0, min(float(target_s), total_avail)), 1)
-    n = _choose_part_count(target, moments_per_clip, n_src)
+# ======================= UNIQUE FOOTAGE ENGINE =======================
+# One brain for choosing, de-duplicating and verifying moments. Pure logic (no Streamlit calls) so it is
+# easy to test. Rules it enforces:
+#   * a clip never uses the same or overlapping time range twice (even by a fraction of a second)
+#   * a clip never reuses footage that another clip already used, unless "allow reuse" is switched on
+#   * near-identical moments are caught by time overlap, repeated dialogue (transcript similarity) and,
+#     for speech-free footage, a matching loudness pattern
+#   * cuts start and end on whole sentences; question + answer and short reactions stay together
+#   * if there is not enough fresh footage the clip comes out shorter (and says so) instead of repeating
+EPS_S = 0.05                 # overlap smaller than this is treated as "touching", not "overlapping"
+CLAIM_PAD_S = 0.30           # guard band kept around every claimed moment
+TEXT_DUP_AT = 0.50           # text similarity at or above this = same dialogue
+MIN_TEXT_TOKENS = 10         # shorter texts cannot be judged by words
+PROFILE_DUP_AT = 0.985       # loudness-pattern correlation at or above this = same audio
+_FILLER_TOKENS = frozenset({"um", "uh", "umm", "uhh", "erm", "hmm", "uhm"})
+_REACT_TOKENS = frozenset({"wow", "haha", "hahaha", "lol", "omg", "whoa", "seriously", "amazing", "crazy",
+                           "insane", "incredible", "unbelievable", "oops", "yikes"})
+_CONT_STARTS = frozenset({"and", "but", "or", "because", "which", "then", "also", "plus", "cause", "though"})
+_SIG_STOP = frozenset({
+    "that", "this", "with", "have", "from", "they", "them", "then", "than", "were", "been", "what", "when",
+    "your", "just", "like", "will", "would", "could", "should", "there", "their", "about", "into", "some",
+    "very", "really", "also", "because", "going", "gonna", "know", "think", "thing", "things", "yeah", "okay",
+})
+_SENT_END_RE = re.compile(r"[.?!…][\"'”’)\]]*\s*$")
 
-    base_w = [1.3, 0.85, 0.95, 1.1]
-    raw_w = [base_w[i % 4] for i in range(n)] if n > 1 else [1.0]
-    w_sum = sum(raw_w)
-    part_durs = [round((w / w_sum) * target, 1) for w in raw_w]
-    part_durs[-1] = round(target - sum(part_durs[:-1]), 1)
-    if min(part_durs) < 0.8:
-        part_durs = [round(target / n, 1)] * n
-        part_durs[-1] = round(target - sum(part_durs[:-1]), 1)
 
-    src_order = list(range(n_src))
-    rng.shuffle(src_order)
-    assign = [src_order[i % n_src] for i in range(n)]
-    levels = [0.10, 0.25, 0.50, 1.0] if allow_overlap else [0.0, 0.10, 0.25, 0.50, 1.0]
+def _merge_ivs(ivs, gap: float = 0.0) -> list[tuple[float, float]]:
+    """Sorted, merged (start, end) tuples. Accepts any iterable of 2-item lists/tuples."""
+    pts: list[tuple[float, float]] = []
+    for iv in ivs or []:
+        try:
+            a, b = float(iv[0]), float(iv[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if b > a:
+            pts.append((a, b))
+    pts.sort()
+    out: list[tuple[float, float]] = []
+    for a, b in pts:
+        if out and a <= out[-1][1] + gap:
+            if b > out[-1][1]:
+                out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
 
-    pool_cache: dict[tuple[int, float], list] = {}
 
-    def get_pool(k: int, d: float):
-        key = (k, round(d, 1))
-        if key not in pool_cache:
-            pool_cache[key] = _source_pool(sources[k], d, scorers[k][0], scorers[k][1], rng)
-        return pool_cache[key]
-
-    def clash(k: int, s: float, e: float, chosen: list[dict], gap) -> bool:
-        if gap is None:
-            return False
-        g = min(gap, max(0.25, float(sources[k]["duration"]) * 0.08))
-        return any(c["k"] == k and s < c["end"] + g and e > c["start"] - g for c in chosen)
-
-    def weighted_pick(cands):
-        cands = sorted(cands, key=lambda x: -x[2])
-        top = cands[: max(4, int(len(cands) * 0.15))]
-        lo = min(c[2] for c in top)
-        weights = [((c[2] - lo) + 0.08) ** 2 for c in top]
-        return rng.choices(top, weights=weights, k=1)[0]
-
-    chosen: list[dict] = []
-    worst = 0
-    for slot in sorted(range(n), key=lambda i: -part_durs[i]):
-        d = part_durs[slot]
-        prefs = [assign[slot]] + [k for k in range(n_src) if k != assign[slot]]
-        pick = None
-        pk = None
-        for gap in (_gap_for(n), 0.25, None):
-            for li, lvl in enumerate(levels):
-                for k in prefs:
-                    used_k = avoid.get(sources[k]["path"], [])
-                    cands = [
-                        p for p in get_pool(k, d)
-                        if not clash(k, p[0], p[1], chosen, gap)
-                        and window_overlap_fraction(p[0], p[1], used_k) <= lvl + 1e-9
-                    ]
-                    if cands:
-                        pick = weighted_pick(cands)
-                        pk = k
-                        worst = max(worst, li)
-                        break
-                if pick:
-                    break
-            if pick:
-                break
-        if pick is None:
-            pk = assign[slot]
-            pick = get_pool(pk, d)[0]
-            worst = len(levels)
-        chosen.append({
-            "k": pk,
-            "source": sources[pk]["path"],
-            "source_name": sources[pk]["name"],
-            "start": float(pick[0]),
-            "end": float(pick[1]),
-        })
-
-    def cur_total() -> float:
-        return sum(m["end"] - m["start"] for m in chosen)
-
-    # Top up so the stitched total really matches the seconds requested.
-    for _ in range(3):
-        deficit = round(target - cur_total(), 2)
-        if deficit < 0.25:
+def _covered(a: float, b: float, merged: list[tuple[float, float]]) -> float:
+    """Seconds of [a, b] that fall inside the merged intervals."""
+    tot = 0.0
+    for x, y in merged:
+        if y <= a:
+            continue
+        if x >= b:
             break
-        for m in rng.sample(chosen, len(chosen)):
-            deficit = round(target - cur_total(), 2)
-            if deficit < 0.15:
-                break
-            dur_k = float(sources[m["k"]]["duration"])
-            others = [c for c in chosen if c is not m and c["k"] == m["k"]]
-            limit_end = min([dur_k] + [c["start"] - 0.1 for c in others if c["start"] >= m["end"]])
-            grow = min(deficit, max(0.0, limit_end - m["end"]))
-            if grow > 0.05:
-                m["end"] = max(m["end"], _floor1(min(limit_end, m["end"] + grow)))
-            deficit = round(target - cur_total(), 2)
-            if deficit < 0.15:
-                break
-            limit_start = max([float(sources[m["k"]].get("min_start") or 0.0)] + [c["end"] + 0.1 for c in others if c["end"] <= m["start"]])
-            grow = min(deficit, max(0.0, m["start"] - limit_start))
-            if grow > 0.05:
-                m["start"] = min(m["start"], _ceil1(max(limit_start, m["start"] - grow)))
+        tot += min(b, y) - max(a, x)
+    return tot
 
-    for m in chosen:
-        k = m["k"]
-        m["start"] = round(m["start"], 1)
-        m["end"] = round(m["end"], 1)
-        m["text"] = transcript_slice(sources[k].get("transcript"), m["start"], m["end"])
-        m["score"] = round(float(scorers[k][0](m["start"], m["end"])), 3)
 
-    ordered = _order_moments(chosen, order_mode, rng)
-    for m in ordered:
-        m.pop("k", None)
-    return ordered, worst
+@functools.lru_cache(maxsize=8192)
+def _text_sig(text: str):
+    toks = tuple(re.findall(r"[a-z0-9']+", str(text or "").lower()))
+    shingles = frozenset(zip(toks, toks[1:], toks[2:]))
+    content = frozenset(t for t in toks if len(t) > 3 and t not in _SIG_STOP)
+    return toks, shingles, content
+
+
+def text_similarity(a: str, b: str) -> float:
+    """0..1. At or above TEXT_DUP_AT two pieces of speech are the same dialogue (even if re-timed or re-worded a bit)."""
+    ta, sa, ca = _text_sig(a)
+    tb, sb, cb = _text_sig(b)
+    if min(len(ta), len(tb)) < MIN_TEXT_TOKENS:
+        return 0.0
+    shared = len(sa & sb)
+    contain = (shared / max(1, min(len(sa), len(sb)))) if (shared >= 4) else 0.0
+    jac = 0.0
+    if min(len(ca), len(cb)) >= 12:          # same topic is fine; only near-identical word sets count as a re-worded repeat
+        jac = len(ca & cb) / max(1, len(ca | cb))
+    return max(contain, jac * (TEXT_DUP_AT / 0.85))
+
+
+def _pearson(x: list[float], y: list[float]) -> float | None:
+    n = min(len(x), len(y))
+    if n < 6:
+        return None
+    mx, my = sum(x[:n]) / n, sum(y[:n]) / n
+    vx = sum((v - mx) ** 2 for v in x[:n]) / n
+    vy = sum((v - my) ** 2 for v in y[:n]) / n
+    if vx < 0.0016 or vy < 0.0016:        # std below 0.04: flat audio says nothing
+        return None
+    cov = sum((x[i] - mx) * (y[i] - my) for i in range(n)) / n
+    return cov / math.sqrt(vx * vy)
+
+
+class FootageEngine:
+    """Picks, de-duplicates and verifies moments across every loaded video."""
+
+    def __init__(self, sources: list[dict], key_terms=(), must_terms=(), rng: random.Random | None = None,
+                 used: dict | None = None, offered: dict | None = None, used_texts=(),
+                 allow_reuse: bool = False, smart_cuts: bool = True):
+        self.src = list(sources)
+        self.n = len(self.src)
+        self.rng = rng or random.Random()
+        self.key_terms = [str(t).lower() for t in key_terms if t]
+        self.must = [str(t).lower() for t in must_terms if t and len(str(t)) > 2]
+        self.allow_reuse = bool(allow_reuse)
+        self.smart = bool(smart_cuts)
+        self.idx = {s["path"]: i for i, s in enumerate(self.src)}
+        self.scorers = [_source_scorer(s, self.key_terms) for s in self.src]
+        self.units = [self._build_units(s) if self.smart else [] for s in self.src]
+        self._words = [self._build_words(s) for s in self.src]
+        self._segs = [self._build_segs(s) for s in self.src]
+        self.set_ledger(used, offered, used_texts)
+        self._claims: dict = {}
+        self._scarcity = 0.0
+        self._pools: dict = {}
+        self._wtext: dict = {}
+
+    # ------------------------------------------------------------------ ledger
+    def set_ledger(self, used, offered=None, used_texts=()) -> None:
+        self.used = [_merge_ivs((used or {}).get(s["path"], [])) for s in self.src]
+        self.offered = [_merge_ivs((offered or {}).get(s["path"], [])) for s in self.src]
+        self.used_texts = [t for t in (used_texts or []) if t]
+        self.batch = [[] for _ in self.src]
+        self.batch_texts: list[str] = []
+        self._claims = {}
+
+    def fresh_seconds(self) -> float:
+        """Footage that no rendered clip has used yet."""
+        tot = 0.0
+        for k, s in enumerate(self.src):
+            lo = float(s.get("min_start") or 0.0)
+            span = max(0.0, float(s["duration"]) - lo)
+            tot += max(0.0, span - _covered(lo, float(s["duration"]), self.used[k]))
+        return tot
+
+    def usable_seconds(self) -> float:
+        return sum(max(0.0, float(s["duration"]) - float(s.get("min_start") or 0.0)) for s in self.src)
+
+    def _claim(self, tag, k: int, s: float, e: float, text: str = "") -> None:
+        self._claims[tag] = (k, s, e, text)
+        self._rebuild_batch()
+
+    def _unclaim(self, tag) -> None:
+        if self._claims.pop(tag, None) is not None:
+            self._rebuild_batch()
+
+    def _rebuild_batch(self) -> None:
+        per: list[list] = [[] for _ in self.src]
+        texts = []
+        for k, s, e, t in self._claims.values():
+            per[k].append((max(0.0, s - CLAIM_PAD_S), e + CLAIM_PAD_S))
+            if t:
+                texts.append(t)
+        self.batch = [_merge_ivs(p) for p in per]
+        self.batch_texts = texts
+
+    # ------------------------------------------------------------------ transcript structure
+    @staticmethod
+    def _build_words(src: dict):
+        tr = src.get("transcript")
+        words = (tr or {}).get("words") if isinstance(tr, dict) else None
+        out = []
+        for w in words or []:
+            if not isinstance(w, dict):
+                continue
+            try:
+                a, b = float(w.get("start")), float(w.get("end"))
+            except (TypeError, ValueError):
+                continue
+            tok = str(w.get("word") or "").strip()
+            if tok and b >= a:
+                out.append((a, b, tok))
+        out.sort()
+        return out, [x[0] for x in out]
+
+    @staticmethod
+    def _build_segs(src: dict):
+        tr = src.get("transcript")
+        out = []
+        for g in ((tr or {}).get("segments") or []) if isinstance(tr, dict) else []:
+            if not isinstance(g, dict):
+                continue
+            txt = re.sub(r"\s+", " ", str(g.get("text") or "")).strip()
+            if not txt:
+                continue
+            try:
+                a = float(g.get("start") or 0.0)
+                b = float(g.get("end") or a)
+            except (TypeError, ValueError):
+                continue
+            out.append((a, max(b, a + 0.2), txt))
+        out.sort()
+        return out, [x[0] for x in out]
+
+    def _build_units(self, src: dict) -> list[dict]:
+        """Spoken sentences (start, end, text). Edges are refined with word timing when the transcript has it."""
+        segs, _ = self._build_segs(src)
+        if not segs:
+            return []
+        dur = float(src["duration"])
+        raw: list[list] = []
+        cur = None
+        prev_end = None
+        for a, b, txt in segs:
+            if cur is not None and prev_end is not None and a - prev_end > 2.5:
+                raw.append(cur)          # a long pause is a natural break
+                cur = None
+            if cur is None:
+                cur = [a, b, [txt]]
+            else:
+                cur[1] = b
+                cur[2].append(txt)
+            prev_end = b
+            if _SENT_END_RE.search(txt) or (cur[1] - cur[0]) >= 12.0:
+                raw.append(cur)
+                cur = None
+        if cur is not None:
+            raw.append(cur)
+        words, wstarts = self._build_words(src)
+        units: list[dict] = []
+        for a, b, parts in raw:
+            if words:
+                i0 = bisect.bisect_left(wstarts, a - 0.35)
+                i1 = bisect.bisect_right(wstarts, b - 0.05)
+                sel = words[i0:i1]
+                if sel:
+                    a2, b2 = sel[0][0], max(w[1] for w in sel[-3:])
+                    if b2 > a2 and abs(a2 - a) <= 1.0 and abs(b2 - b) <= 1.0:
+                        a, b = a2, b2
+            a, b = max(0.0, a), min(dur, b)
+            if b - a < 0.2:
+                continue
+            txt = " ".join(parts).strip()
+            units.append({"a": a, "b": b, "t": txt, "wc": len(txt.split())})
+        units.sort(key=lambda u: u["a"])
+        # a later unit can never begin before the previous one ended
+        for i in range(1, len(units)):
+            if units[i]["a"] < units[i - 1]["b"]:
+                units[i]["a"] = units[i - 1]["b"]
+        return [u for u in units if u["b"] - u["a"] >= 0.2]
+
+    def wtext(self, k: int, s: float, e: float) -> str:
+        """The words actually spoken between s and e."""
+        key = (k, round(s, 2), round(e, 2))
+        hit = self._wtext.get(key)
+        if hit is not None:
+            return hit
+        words, wstarts = self._words[k]
+        if words:
+            i0 = bisect.bisect_left(wstarts, s - 0.02)
+            i1 = bisect.bisect_left(wstarts, e - 0.08)
+            txt = " ".join(w[2] for w in words[i0:i1])
+        else:
+            segs, sstarts = self._segs[k]
+            parts = []
+            if segs:
+                i0 = bisect.bisect_left(sstarts, s - 40.0)
+                for a, b, t in segs[i0:]:
+                    if a >= e:
+                        break
+                    mid = (a + b) / 2.0
+                    if s <= mid <= e or (min(b, e) - max(a, s)) >= 0.5 * (b - a):
+                        parts.append(t)
+            txt = " ".join(parts)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        self._wtext[key] = txt
+        return txt
+
+    # ------------------------------------------------------------------ candidate windows
+    def _lead(self, U, i, lo_s):
+        prev_b = U[i - 1]["b"] if i else 0.0
+        pad = min(0.18, max(0.0, (U[i]["a"] - prev_b) / 2.0))
+        return max(lo_s, U[i]["a"] - pad)
+
+    def _tail(self, U, j, dur):
+        next_a = U[j + 1]["a"] if j + 1 < len(U) else dur
+        pad = min(0.30, max(0.0, (next_a - U[j]["b"]) / 2.0))
+        return min(dur, U[j]["b"] + pad)
+
+    def _unit_windows(self, k: int, d: float, lo_f: float, hi_f: float, max_gap: float):
+        src = self.src[k]
+        U = self.units[k]
+        dur = float(src["duration"])
+        lo_s = float(src.get("min_start") or 0.0)
+        d_lo, d_hi = max(2.0, d * lo_f), d * hi_f + 0.4
+        out = []
+        n = len(U)
+        for i in range(n):
+            if U[i]["a"] < lo_s - 0.01:
+                continue
+            if (i > 0 and U[i - 1]["t"].rstrip().endswith("?") and U[i]["a"] - U[i - 1]["b"] <= 2.0
+                    and U[i - 1]["a"] >= lo_s):
+                continue                      # an answer starts with its question, not without it
+            s = self._lead(U, i, lo_s)
+            j = i
+            while j < n:
+                if j > i and U[j]["a"] - U[j - 1]["b"] > max_gap:
+                    break
+                e = self._tail(U, j, dur)
+                span = e - s
+                if span > d_hi:
+                    break
+                if span >= d_lo:
+                    if (U[j]["t"].rstrip().endswith("?") and j + 1 < n
+                            and U[j + 1]["a"] - U[j]["b"] <= 2.5):
+                        j += 1                # keep the answer with its question
+                        continue
+                    out.append((i, j, round(s, 2), round(e, 2)))
+                    if j + 1 < n and U[j + 1]["wc"] <= 4 and U[j + 1]["a"] - U[j]["b"] <= 1.2:
+                        e2 = self._tail(U, j + 1, dur)      # a short reaction belongs to what came before
+                        if e2 - s <= d_hi:
+                            out.append((i, j + 1, round(s, 2), round(e2, 2)))
+                j += 1
+        return out
+
+    def _score_unit_window(self, k: int, i: int, j: int, s: float, e: float):
+        U = self.units[k]
+        base = self.scorers[k][0](s, e)
+        seg = U[i:j + 1]
+        dur = max(0.5, e - s)
+        text = " ".join(u["t"] for u in seg)
+        low = text.lower()
+        toks = re.findall(r"[a-z']+", low)
+        wc = len(toks)
+        wps = wc / dur
+        speech = sum(u["b"] - u["a"] for u in seg)
+        sil = max(0.0, 1.0 - speech / dur)
+        fill = (sum(1 for t in toks if t in _FILLER_TOKENS) + low.count("you know")) / max(1, wc)
+        react = sum(1 for t in toks if t in _REACT_TOKENS)
+        must_hits = sum(1 for t in self.must if t in low)
+        sc = (base + 0.25 + 0.20 * min(1.0, wps / 2.2) - 0.7 * max(0.0, sil - 0.12) - 0.8 * max(0.0, fill - 0.10)
+              + 0.08 * min(3, text.count("?")) + 0.06 * min(3, text.count("!")) + 0.10 * min(2, react)
+              + 0.30 * min(2, must_hits))
+        if toks and toks[0] in _CONT_STARTS:
+            sc -= 0.15
+        if not _SENT_END_RE.search(seg[-1]["t"].strip()):
+            sc -= 0.10
+        return sc, text
+
+    @staticmethod
+    def _valley(energy, t: float, radius: float, lo: float, hi: float) -> float:
+        if not energy:
+            return t
+        best, best_v = t, None
+        for i in range(max(0, int(t - radius)), int(t + radius) + 2):
+            c = i + 0.5
+            if i >= len(energy) or c < lo or c > hi:
+                continue
+            v = energy[i] + 0.02 * abs(c - t)
+            if best_v is None or v < best_v:
+                best, best_v = c, v
+        return best
+
+    def _grid_windows(self, k: int, d: float):
+        src = self.src[k]
+        dur = float(src["duration"])
+        lo_s = max(0.0, min(float(src.get("min_start") or 0.0), max(0.0, dur - 0.8)))
+        d = max(0.5, min(float(d), dur - lo_s))
+        max_s = max(lo_s, dur - d)
+        score = self.scorers[k][0]
+        if max_s <= lo_s + 0.05:
+            return [(round(lo_s, 2), round(min(dur, lo_s + d), 2), score(lo_s, dur))]
+        step = max(0.5, d / 3.0, dur / 700.0)
+        t = lo_s + self.rng.uniform(0.0, step)
+        starts = [lo_s, max_s]
+        while t <= max_s + 1e-6:
+            starts.append(min(max_s, t))
+            t += step
+        energy = src.get("energy") if self.smart else None
+        out, seen = [], set()
+        for st0 in sorted(set(round(x, 1) for x in starts)):
+            s2 = self._valley(energy, st0, 1.2, lo_s, max_s) if energy else st0
+            e2 = min(dur, s2 + d)
+            if e2 - s2 < min(d, 0.8) - 1e-6:
+                continue
+            key = round(s2, 1)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((round(s2, 2), round(e2, 2), score(s2, e2)))
+        return out
+
+    def pool(self, k: int, d: float, level: int):
+        """Scored candidate windows (start, end, score) of about d seconds in source k."""
+        lvl = 0 if level <= 0 else 1
+        key = (k, round(d * 2) / 2.0, lvl)
+        hit = self._pools.get(key)
+        if hit is not None:
+            return hit
+        lo_f, hi_f, gap = (0.80, 1.25, 1.6) if lvl == 0 else (0.55, 1.70, 3.0)
+        U = self.units[k]
+        dur = float(self.src[k]["duration"])
+        speechy = bool(U) and sum(u["b"] - u["a"] for u in U) >= 0.20 * dur
+        out = []
+        if U and speechy:
+            for i, j, s, e in self._unit_windows(k, d, lo_f, hi_f, gap):
+                sc, text = self._score_unit_window(k, i, j, s, e)
+                self._wtext[(k, round(s, 2), round(e, 2))] = re.sub(r"\s+", " ", text).strip()
+                out.append((s, e, sc + self.rng.uniform(0.0, 0.15)))
+        if (not out) or lvl >= 1 or not speechy:
+            for s, e, sc in self._grid_windows(k, d):
+                out.append((s, e, sc + self.rng.uniform(0.0, 0.15) - (0.10 if U and speechy else 0.0)))
+        self._pools[key] = out
+        return out
+
+    # ------------------------------------------------------------------ rules
+    def _sep(self, k: int, level: int) -> float:
+        dur = float(self.src[k]["duration"])
+        return max(1.5, min(15.0, dur * 0.02)) if level <= 0 else 0.3
+
+    def _same_clip_clash(self, k: int, s: float, e: float, own, level: int) -> bool:
+        sep = self._sep(k, level)
+        for k2, s2, e2 in own:
+            if k2 == k and s < e2 + sep and e > s2 - sep:
+                return True
+        return False
+
+    def _text_clash(self, k: int, s: float, e: float, own, level: int) -> bool:
+        txt = self.wtext(k, s, e)
+        if len(_text_sig(txt)[0]) >= MIN_TEXT_TOKENS:
+            for k2, s2, e2 in own:
+                if text_similarity(txt, self.wtext(k2, s2, e2)) >= TEXT_DUP_AT:
+                    return True
+            if level < 2:
+                for other in self.used_texts:
+                    if text_similarity(txt, other) >= TEXT_DUP_AT:
+                        return True
+                for other in self.batch_texts:
+                    if text_similarity(txt, other) >= TEXT_DUP_AT:
+                        return True
+            return False
+        # no usable words: compare loudness patterns inside the same clip
+        en = self.src[k].get("energy")
+        if en:
+            for k2, s2, e2 in own:
+                en2 = self.src[k2].get("energy")
+                if en2 and (e - s) >= 6 and (e2 - s2) >= 6:
+                    n = int(min(e - s, e2 - s2))
+                    r = _pearson(en[int(s):int(s) + n], en2[int(s2):int(s2) + n])
+                    if r is not None and r >= PROFILE_DUP_AT:
+                        return True
+        return False
+
+    def _fresh(self, k: int, s: float, e: float, level: int, own):
+        """(ok, penalty). level 0 = brand-new footage, 1 = may reuse footage that was only previewed,
+        2 = (only with allow_reuse) may reuse footage other clips used. Inside one clip repeats are never allowed."""
+        if self._same_clip_clash(k, s, e, own, level):
+            return False, 0.0
+        cov = _covered(s, e, self.used[k]) + _covered(s, e, self.batch[k])
+        if level < 2 and cov > EPS_S:
+            return False, 0.0
+        if level == 0 and _covered(s, e, self.offered[k]) > EPS_S:
+            return False, 0.0
+        if self._text_clash(k, s, e, own, level):
+            return False, 0.0
+        pen = 0.0
+        if level >= 2:
+            pen = 2.0 * min(1.0, cov / max(0.5, e - s))
+        return True, pen
+
+    def _coherence(self, k: int, s: float, e: float, own) -> float:
+        if not own:
+            return 0.0
+        ca = _text_sig(self.wtext(k, s, e))[2]
+        if len(ca) < 4:
+            return 0.0
+        best = 0.0
+        for k2, s2, e2 in own:
+            cb = _text_sig(self.wtext(k2, s2, e2))[2]
+            if len(cb) >= 4:
+                best = max(best, len(ca & cb) / max(1, len(ca | cb)))
+        return 0.25 * min(1.0, best / 0.15)
+
+    def _packing_bonus(self, k: int, s: float, e: float) -> float:
+        """When footage is tight, prefer windows that sit flush against used/claimed footage or the video's edges,
+        so the unused remainder stays in one big piece instead of many unusable crumbs."""
+        if self._scarcity <= 0.0:
+            return 0.0
+        src = self.src[k]
+        lo, dur = float(src.get("min_start") or 0.0), float(src["duration"])
+        flush = abs(s - lo) <= 1.2 or abs(e - dur) <= 1.2
+        if not flush:
+            for x, y in _merge_ivs(list(self.used[k]) + list(self.batch[k])):
+                if abs(s - y) <= 1.2 or abs(e - x) <= 1.2:
+                    flush = True
+                    break
+        return 0.6 * self._scarcity if flush else 0.0
+
+    def _weighted(self, cands):
+        lo = min(c[3] for c in cands)
+        weights = [((c[3] - lo) + 0.08) ** 2 for c in cands]
+        return self.rng.choices(cands, weights=weights, k=1)[0]
+
+    def _pick(self, d: float, prefs: list[int], own, max_level: int | None = None, take: int = 12):
+        """Best fresh window of about d seconds. Returns (k, s, e, score, level) or None."""
+        top = (2 if self.allow_reuse else 1) if max_level is None else max_level
+        for level in range(0, top + 1):
+            for k in prefs:
+                cands = []
+                for s, e, sc in sorted(self.pool(k, d, level), key=lambda c: -c[2]):
+                    ok, pen = self._fresh(k, s, e, level, own)
+                    if not ok:
+                        continue
+                    cands.append((k, s, e, sc - pen + self._coherence(k, s, e, own) + self._packing_bonus(k, s, e)))
+                    if len(cands) >= (take if self._scarcity <= 0.0 else take * 8):
+                        break
+                if cands:
+                    cands.sort(key=lambda c: -c[3])
+                    c = self._weighted(cands[:take])
+                    return c[0], c[1], c[2], c[3], level
+        return None
+
+    # ------------------------------------------------------------------ planning
+    @staticmethod
+    def _part_durations(target: float, n: int) -> list[float]:
+        base_w = [1.3, 0.85, 0.95, 1.1]
+        raw_w = [base_w[i % 4] for i in range(n)] if n > 1 else [1.0]
+        tot = sum(raw_w)
+        durs = [round((w / tot) * target, 1) for w in raw_w]
+        durs[-1] = round(target - sum(durs[:-1]), 1)
+        if min(durs) < 0.8:
+            durs = [round(target / n, 1)] * n
+            durs[-1] = round(target - sum(durs[:-1]), 1)
+        return durs
+
+    def _fit_clip(self, ci: int, picks: dict, target: float, tol: float) -> None:
+        """Swap moments for same-quality alternatives until the stitched length lands on the target."""
+        def total() -> float:
+            return sum(p[2] - p[1] for p in picks.values())
+
+        for _ in range(5):
+            diff = target - total()
+            if abs(diff) <= tol:
+                return
+            own_all = {t: (p[0], p[1], p[2]) for t, p in picks.items()}
+            best = None
+            for tag, p in sorted(picks.items(), key=lambda kv: kv[1][3]):
+                k0, s0, e0, sc0, lvl0 = p
+                want = (e0 - s0) + diff
+                if want < 2.5:
+                    continue
+                self._unclaim((ci, tag))          # free this moment while we look for a replacement
+                own = [v for t, v in own_all.items() if t != tag]
+                try:
+                    for k in [k0] + [x for x in range(self.n) if x != k0]:
+                        cand = sorted(self.pool(k, want, min(lvl0, 1)), key=lambda c: -c[2])[:40]
+                        for s, e, sc in cand:
+                            new_err = abs(target - (total() - (e0 - s0) + (e - s)))
+                            if new_err >= abs(diff) - 0.2:
+                                continue
+                            ok, pen = self._fresh(k, s, e, lvl0, own)
+                            if not ok:
+                                continue
+                            rank = (round(new_err, 1), -(sc - pen))
+                            if best is None or rank < best[0]:
+                                best = (rank, tag, (k, s, e, sc - pen, lvl0))
+                finally:
+                    self._claim((ci, tag), k0, s0, e0, self.wtext(k0, s0, e0))
+            if best is None:
+                return
+            _, tag, newp = best
+            self._unclaim((ci, tag))
+            picks[tag] = newp
+            self._claim((ci, tag), newp[0], newp[1], newp[2], self.wtext(newp[0], newp[1], newp[2]))
+
+    def plan(self, target_s: float, count: int, moments_per_clip: int, order_mode: str) -> tuple[list[dict], dict]:
+        """Plan `count` clips that share no footage. Returns (clips, report)."""
+        rng = self.rng
+        self._pools.clear()
+        self._claims = {}
+        self._rebuild_batch()
+        usable = self.usable_seconds()
+        fresh_before = self.fresh_seconds()
+        target = round(max(1.0, min(float(target_s), usable)), 1)
+        self._scarcity = min(1.0, (count * target) / max(1.0, fresh_before)) if (count * target) / max(1.0, fresh_before) >= 0.35 else 0.0
+        n = _choose_part_count(target, moments_per_clip, self.n)
+        durs = self._part_durations(target, n)
+        tol = max(1.0, 0.06 * target) if any(self.units) else 0.4
+        slot_order = sorted(range(n), key=lambda i: -durs[i])
+        src_order = list(range(self.n))
+        picks: list[dict] = [{} for _ in range(count)]
+        assign = []
+        for ci in range(count):
+            rng.shuffle(src_order)
+            assign.append([src_order[(ci + i) % self.n] for i in range(n)])
+        for slot in slot_order:                       # slot by slot across clips so no clip hogs the best moments
+            for ci in range(count):
+                own = [(p[0], p[1], p[2]) for p in picks[ci].values()]
+                prefs = [assign[ci][slot]] + [x for x in range(self.n) if x != assign[ci][slot]]
+                got = self._pick(durs[slot], prefs, own)
+                if got is None:
+                    continue
+                picks[ci][slot] = got
+                self._claim((ci, slot), got[0], got[1], got[2], self.wtext(got[0], got[1], got[2]))
+        clips = []
+        for ci in range(count):
+            if not picks[ci]:
+                continue
+            self._fit_clip(ci, picks[ci], target, tol)
+            own = [(p[0], p[1], p[2]) for p in picks[ci].values()]
+            tot = sum(p[2] - p[1] for p in picks[ci].values())
+            missing = round(target - tot, 1)
+            if missing > max(tol, 2.0):                # fill the gap with one more fresh moment
+                got = self._pick(missing, list(range(self.n)), own)
+                if got is not None:
+                    tag = f"x{ci}"
+                    picks[ci][tag] = got
+                    self._claim((ci, tag), got[0], got[1], got[2], self.wtext(got[0], got[1], got[2]))
+                    self._fit_clip(ci, picks[ci], target, tol)
+            tot = sum(p[2] - p[1] for p in picks[ci].values())
+            if tot > target + tol and len(picks[ci]) > 1:          # too long: drop the weakest moment if it still fits
+                weakest = min(picks[ci].items(), key=lambda kv: kv[1][3])
+                if tot - (weakest[1][2] - weakest[1][1]) >= target - tol:
+                    picks[ci].pop(weakest[0])
+                    self._unclaim((ci, weakest[0]))
+                    tot = sum(p[2] - p[1] for p in picks[ci].values())
+            moments = []
+            for p in picks[ci].values():
+                k, s, e, sc, lvl = p
+                moments.append({
+                    "k": k, "source": self.src[k]["path"], "source_name": self.src[k]["name"],
+                    "start": round(s, 2), "end": round(e, 2), "text": self.wtext(k, s, e),
+                    "score": round(float(self.scorers[k][0](s, e)), 3), "level": lvl,
+                })
+            moments = _order_moments(moments, order_mode, rng)
+            for m in moments:
+                m.pop("k", None)
+            worst = max((m.pop("level") for m in moments), default=0)
+            clips.append({
+                "moments": moments, "worst": worst, "total": round(tot, 1),
+                "shortfall": max(0.0, round(target - tot, 1)) if target - tot > tol else 0.0,
+            })
+        report = {
+            "requested_clips": int(count), "made": len(clips), "target_s": target,
+            "fresh_before_s": round(fresh_before, 1), "fresh_after_s": round(self.fresh_seconds_after_claims(), 1),
+            "usable_s": round(usable, 1), "parts": n,
+        }
+        return clips, report
+
+    def fresh_seconds_after_claims(self) -> float:
+        tot = 0.0
+        for k, s in enumerate(self.src):
+            lo = float(s.get("min_start") or 0.0)
+            dur = float(s["duration"])
+            span = max(0.0, dur - lo)
+            both = _merge_ivs(list(self.used[k]) + list(self.batch[k]))
+            tot += max(0.0, span - _covered(lo, dur, both))
+        return tot
+
+    # ------------------------------------------------------------------ final gate
+    def verify(self, moments: list[dict], target_s: float | None = None) -> dict:
+        """Last check before rendering. Repairs overlaps / repeats with fresh footage, drops what cannot be fixed.
+        Returns {moments, issues, replaced, dropped, shortfall_s, ok}."""
+        issues: list[str] = []
+        self._claims = {}
+        self._rebuild_batch()
+        moments = list(moments or [])
+        result: list[dict | None] = [None] * len(moments)
+        accepted: list[tuple[int, float, float]] = []
+        bad: list[tuple[int, dict, str, float, int | None]] = []
+        total = 0.0
+        for pos, m in enumerate(moments):
+            k = self.idx.get(m.get("source"))
+            try:
+                s, e = float(m["start"]), float(m["end"])
+            except (KeyError, TypeError, ValueError):
+                issues.append("A segment had no valid start/end and was removed.")
+                continue
+            if k is None:
+                result[pos] = m                              # source not loaded here: cannot be verified
+                total += max(0.0, e - s)
+                continue
+            dur = float(self.src[k]["duration"])
+            s2, e2 = max(0.0, s), min(dur, e)
+            if e2 - s2 < 0.5:
+                bad.append((pos, m, "range is outside the video or shorter than 0.5s", max(1.0, e - s), k))
+                continue
+            txt = self.wtext(k, s2, e2)
+            reason = None
+            for k2, a2, b2 in accepted:
+                if k2 == k and s2 < b2 - EPS_S and e2 > a2 + EPS_S:
+                    reason = "overlaps another segment in the same clip"
+                    break
+                if text_similarity(txt, self.wtext(k2, a2, b2)) >= TEXT_DUP_AT:
+                    reason = "repeats dialogue already in this clip"
+                    break
+                if not txt.strip():
+                    en, en2 = self.src[k].get("energy"), self.src[k2].get("energy")
+                    if en and en2 and (e2 - s2) >= 6 and (b2 - a2) >= 6:
+                        n = int(min(e2 - s2, b2 - a2))
+                        r = _pearson(en[int(s2):int(s2) + n], en2[int(a2):int(a2) + n])
+                        if r is not None and r >= PROFILE_DUP_AT:
+                            reason = "has the same audio pattern as another segment in this clip"
+                            break
+            if reason is None and not self.allow_reuse:
+                if _covered(s2, e2, self.used[k]) > EPS_S:
+                    reason = "was already used in another clip"
+                elif any(text_similarity(txt, o) >= TEXT_DUP_AT for o in self.used_texts):
+                    reason = "repeats dialogue from another clip"
+            if reason:
+                bad.append((pos, m, reason, e2 - s2, k))
+                continue
+            m2 = dict(m)
+            m2["start"], m2["end"] = round(s2, 2), round(e2, 2)
+            result[pos] = m2
+            accepted.append((k, s2, e2))
+            total += e2 - s2
+            self._claim(("v", pos), k, s2, e2, txt)
+        replaced = dropped = 0
+
+        def _new_moment(got):
+            kk, s, e, _sc, _lvl = got
+            return {
+                "source": self.src[kk]["path"], "source_name": self.src[kk]["name"], "start": round(s, 2),
+                "end": round(e, 2), "text": self.wtext(kk, s, e),
+                "score": round(float(self.scorers[kk][0](s, e)), 3),
+            }
+
+        top = 2 if self.allow_reuse else 1
+        for pos, m, reason, dur, k in bad:
+            label = f"{str(m.get('source_name') or 'segment')[:18]} {float(m.get('start', 0)):.1f}-{float(m.get('end', 0)):.1f}s"
+            prefs = ([k] if k is not None else []) + [x for x in range(self.n) if x != k]
+            got = self._pick(dur, prefs, list(accepted), max_level=top) if prefs else None
+            if got is None:
+                dropped += 1
+                issues.append(f"Removed {label}: it {reason} and no fresh footage was left to replace it.")
+                continue
+            nm = _new_moment(got)
+            result[pos] = nm
+            accepted.append((got[0], got[1], got[2]))
+            total += got[2] - got[1]
+            self._claim(("v", pos), got[0], got[1], got[2], nm["text"])
+            replaced += 1
+            issues.append(f"Replaced {label}: it {reason}. New spot: {nm['source_name'][:18]} {got[1]:.1f}-{got[2]:.1f}s.")
+        extra: list[dict] = []
+        shortfall = 0.0
+        if target_s:
+            tol = max(1.0, 0.06 * float(target_s))
+            missing = round(float(target_s) - total, 1)
+            if missing > max(tol, 2.0) and (dropped or replaced):
+                got = self._pick(missing, list(range(self.n)), list(accepted), max_level=top)
+                if got is not None:
+                    nm = _new_moment(got)
+                    extra.append(nm)
+                    total += got[2] - got[1]
+                    issues.append(f"Added a fresh {got[2] - got[1]:.1f}s moment to make up for removed footage.")
+            shortfall = max(0.0, round(float(target_s) - total, 1))
+            if shortfall <= tol:
+                shortfall = 0.0
+        out = [m for m in result if m is not None] + extra
+        return {"moments": out, "issues": issues, "replaced": replaced, "dropped": dropped,
+                "shortfall_s": shortfall, "ok": bool(out)}
 
 
 def build_mixed_candidates(
@@ -2164,55 +2802,69 @@ def build_mixed_candidates(
     title_offset: int = 0,
     moments_per_clip: int = 0,
     order_mode: str = "",
-) -> tuple[list[dict], list[str]]:
+    used: dict | None = None,
+    used_texts=(),
+    smart_cuts: bool = True,
+) -> tuple[list[dict], list[str], dict]:
+    """Plan clips that share no footage. `avoid` = used + previewed spots, `used` = spots other clips really used.
+    Returns (candidates, recipe signatures, report). Fewer candidates than asked means the fresh footage ran out."""
     count = max(1, min(6, int(clip_count or 2)))
-    rng = random.Random(uuid.uuid4().int)
     an = analysis if isinstance(analysis, dict) else {}
     term_src = " ".join(
         [str(brief or "")]
         + [str(x) for f in ("must_include", "required_scenes_or_moments", "deliverables") for x in (an.get(f) or [])]
     )
     key_terms = _extract_key_terms(term_src, limit=14)
-    scorers = [_source_scorer(s, key_terms) for s in sources]
-    avoid_live = {k: list(v) for k, v in (avoid or {}).items()}
-    seen = set(seen_signatures or [])
-    results: list[dict] = []
+    must_terms = _extract_key_terms(" ".join(str(x) for f in ("must_include", "required_scenes_or_moments")
+                                             for x in (an.get(f) or [])), limit=8)
+    seen = list(seen_signatures or [])
     has_signal = any(s.get("energy") or s.get("motion") or s.get("transcript") for s in sources)
+    used_map = used if used is not None else avoid
+    offered_map = {p: [iv for iv in (avoid or {}).get(p, [])] for p in (avoid or {})}
+    eng = FootageEngine(
+        sources, key_terms, must_terms, random.Random(uuid.uuid4().int),
+        used=used_map, offered=offered_map, used_texts=used_texts,
+        allow_reuse=allow_overlap, smart_cuts=smart_cuts,
+    )
 
-    batch_windows: dict[str, list[list[float]]] = {}
+    def _quality(cl: list[dict]) -> float:
+        return (sum(m["score"] for c in cl for m in c["moments"])
+                - 3.0 * sum(c["shortfall"] for c in cl) + 5.0 * len(cl))
 
-    def _overlap_score(moms: list[dict]) -> tuple[float, float]:
-        tot = max(0.1, sum(m["end"] - m["start"] for m in moms))
-        b = sum((m["end"] - m["start"]) * window_overlap_fraction(m["start"], m["end"], batch_windows.get(m["source"], [])) for m in moms) / tot
-        h = sum((m["end"] - m["start"]) * window_overlap_fraction(m["start"], m["end"], (avoid or {}).get(m["source"], [])) for m in moms) / tot
-        return b, h
-
-    for idx in range(count):
-        picked = None
-        best_score = 1e9
-        base_n = _choose_part_count(max(1.0, min(float(target_seconds), _usable_total(sources))), moments_per_clip, len(sources))
-        for _attempt in range(40):
-            mpc_try = moments_per_clip
-            if _attempt >= 14:
-                mpc_try = max(1, min(12, base_n + (_attempt - 13) % 4))
-            moments, worst = _build_mixed_moments(
-                sources, scorers, target_seconds, avoid_live, mpc_try, order_mode, allow_overlap, rng
-            )
-            sig = _moments_signature(moments)
-            b_ov, h_ov = _overlap_score(moments)
-            score = 4.0 * b_ov + h_ov + (2.0 if sig in seen else 0.0)
-            if score < best_score:
-                best_score = score
-                picked = (moments, worst, sig, b_ov)
-            if score < 0.03:
+    # Not enough unused footage for every clip at full length? Make fewer FULL clips instead of many stubs.
+    chosen = None
+    for n_try in range(count, 0, -1):
+        for _attempt in range(6):                         # greedy packing is random: try several packings before giving up a clip
+            eng.rng = random.Random(uuid.uuid4().int)
+            clips, report = eng.plan(target_seconds, n_try, moments_per_clip, order_mode)
+            worst_ratio = max((c["shortfall"] / max(1.0, report["target_s"]) for c in clips), default=1.0)
+            if clips and len(clips) == n_try and (worst_ratio <= 0.35 or n_try == 1):
+                chosen = (n_try, clips, report)
                 break
-        moments, worst, sig, b_ov = picked
+        if chosen:
+            break
+    if chosen is None:
+        return [], list(seen_signatures or []), {
+            "requested_clips": count, "made": 0, "target_s": float(target_seconds), "fresh_before_s": 0.0,
+            "fresh_after_s": 0.0, "usable_s": eng.usable_seconds(), "parts": 0, "reduced_to": 0,
+        }
+    n_final, clips, report = chosen
+    best = (_quality(clips), clips, report)
+    for _ in range(2):                                    # two more independent plans for the same clip count; keep the best
+        eng.rng = random.Random(uuid.uuid4().int)
+        c2, r2 = eng.plan(target_seconds, n_final, moments_per_clip, order_mode)
+        if len(c2) == len(clips) and _quality(c2) > best[0]:
+            best = (_quality(c2), c2, r2)
+    _, clips, report = best
+    report["requested_clips"] = count
+    report["reduced_to"] = n_final if n_final < count else 0
+    results: list[dict] = []
+    for idx, c in enumerate(clips):
+        moments = c["moments"]
         for m in moments:
-            batch_windows.setdefault(m["source"], []).append([m["start"], m["end"]])
-        seen.add(sig)
-        for m in moments:
-            avoid_live.setdefault(m["source"], []).append([m["start"], m["end"]])
-
+            m["text"] = normalize_english_subtitle_text(m.get("text") or "")
+        sig = _moments_signature(moments)
+        seen.append(sig)
         pick_num = int(title_offset) + idx + 1
         stitched_dur = round(sum(max(0.1, m["end"] - m["start"]) for m in moments), 1)
         names: list[str] = []
@@ -2222,12 +2874,8 @@ def build_mixed_candidates(
         all_spoken = " ".join(m["text"] for m in moments if m.get("text")).strip()
         span_summary = ", ".join(f"{m['source_name'][:10]} {m['start']:.1f}-{m['end']:.1f}s" for m in moments)
         good_hook = pick_good_hook(
-            all_spoken,
-            brief=brief,
-            analysis=analysis,
-            clip_index=pick_num - 1,
-            custom_hook=custom_hook,
-            force_custom=force_custom_hook,
+            all_spoken, brief=brief, analysis=analysis, clip_index=pick_num - 1,
+            custom_hook=custom_hook, force_custom=force_custom_hook,
         )
         avg_score = sum(m.get("score", 0.0) for m in moments) / max(1, len(moments))
         if not has_signal:
@@ -2238,7 +2886,13 @@ def build_mixed_candidates(
             conf = "medium"
         else:
             conf = "low"
-
+        notes: list[str] = []
+        if c["worst"] == 1:
+            notes.append("Fresh footage was limited, so part of this clip uses spots that were only previewed (never rendered).")
+        if c["worst"] >= 2:
+            notes.append("Reuse is switched on: part of this clip reuses footage another clip already used.")
+        if c["shortfall"] > 0:
+            notes.append(f"Only {stitched_dur:.1f}s of unused footage was left, so this clip is {c['shortfall']:.1f}s shorter than asked.")
         results.append({
             "cid": uuid.uuid4().hex[:8],
             "title": f"Mix Stitch #{pick_num} ({len(moments)} moment{'s' if len(moments) != 1 else ''} · {len(names)} video{'s' if len(names) != 1 else ''})",
@@ -2255,15 +2909,38 @@ def build_mixed_candidates(
             "hook": str(good_hook)[:44],
             "risk": "",
             "confidence": conf,
-            "relaxed": worst > 0,
+            "relaxed": c["worst"] > 0,
             "requested_moments": int(moments_per_clip or 0),
             "moments_capped": bool(moments_per_clip and len(moments) < int(moments_per_clip)),
             "peak_score": round(avg_score, 3),
             "signature": sig,
-            "overlap_with_others": round(float(b_ov), 2),
+            "overlap_with_others": 0.0,
+            "unique_footage": c["worst"] < 2,
+            "shortfall_s": c["shortfall"],
+            "unique_notes": notes,
+            "cuts": "sentence-aware" if (smart_cuts and any(s.get("transcript") for s in sources)) else "timed",
         })
+    return results, seen, report
 
-    return results, list(seen)
+
+def refresh_candidate_fields(c: dict) -> None:
+    """Recompute everything derived from a candidate's moments after the moments were repaired."""
+    moments = c.get("moments") or []
+    names: list[str] = []
+    for m in moments:
+        if m.get("source_name") and m["source_name"] not in names:
+            names.append(m["source_name"])
+    dur = round(sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments), 1)
+    c["stitched_duration"] = dur
+    c["sources_used"] = names
+    c["source_video_name"] = " + ".join(names)
+    if moments:
+        c["start"], c["end"] = float(moments[0]["start"]), float(moments[-1]["end"])
+        c["signature"] = _moments_signature(moments)
+        c["peak_score"] = round(sum(m.get("score", 0.0) for m in moments) / len(moments), 3)
+        c["campaign_match"] = f"Stitched {len(moments)} moments from {len(names)} video(s) ({dur:.1f}s)"
+        head = str(c.get("title") or "").split(" (")[0] or "Mix Stitch"
+        c["title"] = f"{head} ({len(moments)} moment{'s' if len(moments) != 1 else ''} · {len(names)} video{'s' if len(names) != 1 else ''})"
 
 
 # ----------------------------- CAMPAIGN & CLIP INTELLIGENCE -------------
@@ -3717,6 +4394,28 @@ def render_video(
     return None
 
 
+def _guard_moments(moments: list[dict], default_source: str | None) -> None:
+    """Last line of defence before FFmpeg runs: a clip may never repeat or overlap its own footage."""
+    seen: list[tuple[str, float, float]] = []
+    for m in moments:
+        msrc = str(m.get("source") or default_source or "")
+        try:
+            a, b = float(m["start"]), float(m["end"])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError("A segment has no valid start/end time.")
+        if b - a < 0.5:
+            raise RuntimeError(f"A segment ({a:.1f}s-{b:.1f}s) is shorter than half a second.")
+        for s2, a2, b2 in seen:
+            if s2 == msrc and a < b2 - EPS_S and b > a2 + EPS_S:
+                raise RuntimeError(
+                    f"Segments {a:.1f}-{b:.1f}s and {a2:.1f}-{b2:.1f}s overlap, so the clip would repeat footage. "
+                    "Pick different spots and try again.")
+        seen.append((msrc, a, b))
+    free = free_disk_mb()
+    if 0 <= free < 250:
+        raise RuntimeError(f"Only {free:.0f} MB of disk space is free. Delete old clips or use Clean temp files, then try again.")
+
+
 def render_stitched_clip(
     source: str,
     output: str,
@@ -3747,6 +4446,7 @@ def render_stitched_clip(
     so one clip can mix footage from up to 3 different videos."""
     if not moments:
         raise RuntimeError("No peak moments selected to stitch.")
+    _guard_moments(moments, source)
     for m in moments:
         msrc = m.get("source") or source
         if not msrc or not Path(msrc).exists():
@@ -3786,6 +4486,14 @@ def render_stitched_clip(
             src_has_audio = has_audio_for(m_src)
             s_v = round(max(0.0, float(m["start"])), 2)
             e_v = round(max(s_v + 0.5, float(m["end"])), 2)
+            try:
+                src_len = float(probe_video(m_src).get("duration") or 0.0)
+            except Exception:
+                src_len = 0.0
+            if src_len > 1.0 and e_v > src_len:          # never ask FFmpeg for footage past the end of the file
+                e_v = round(src_len, 2)
+                if e_v - s_v < 0.5:
+                    s_v = max(0.0, round(e_v - 0.5, 2))
             seg_d = round(e_v - s_v, 2)
             total_dur = round(total_dur + seg_d, 2)
             if status_cb:
@@ -4119,6 +4827,7 @@ def _plan_key() -> str:
         f"{round(_clamp_secs(ss.get('auto_clip_seconds'), 30.0), 2)}#"
         f"{int(ss.get('auto_clip_count') or 2)}#{int(ss.get('moments_per_clip') or 0)}#"
         f"{ss.get('moment_order')}#{bool(ss.get('mix_all_videos', True))}#"
+        f"{bool(ss.get('allow_overlap_windows', False))}#{bool(ss.get('smart_cuts', True))}#"
         f"{bool(ss.get('src_hook_remove', True))}#{ss.get('src_hook_skip_s')}#{own_hook_text()}#{paths}"
     )
 
@@ -4161,56 +4870,276 @@ def _gather_sources() -> list[dict]:
     return out
 
 
-def sentence_spans(transcript: dict | None) -> list[tuple[float, float]]:
-    """(start, end) of each spoken sentence. Falls back to speech segments if there is no punctuation."""
-    segs = [g for g in ((transcript or {}).get("segments") or []) if isinstance(g, dict) and str(g.get("text") or "").strip()]
-    spans, opened = [], None
-    for g in segs:
-        opened = float(g.get("start") or 0.0) if opened is None else opened
-        if re.search(r"[.?!…][\"'”’)]*\s*$", str(g["text"])):
-            spans.append((opened, float(g.get("end") or opened)))
-            opened = None
-    if len(spans) < 2:
-        spans = [(float(g.get("start") or 0.0), float(g.get("end") or 0.0)) for g in segs]
-    return spans
+# ======================= FOOTAGE LEDGER (what was used, across clips, regeneration and reloads) =======================
+# Source of truth = every rendered clip's recorded moments, plus the saved "used spots" list. Rebuilt from the clips on every
+# plan and every workspace reload, so nothing is lost when a workspace is reopened. Only "Reset used spots", Re-clip Fresh and
+# Start New Job free footage again.
+def _slot_maps():
+    slots = [s for s in (st.session_state.get("source_videos") or []) if s.get("path")]
+    by_path = {s["path"]: s for s in slots}
+    by_name: dict[str, str] = {}
+    by_file: dict[str, str] = {}
+    for s in slots:
+        by_name.setdefault(str(s.get("name") or ""), s["path"])
+        by_file.setdefault(Path(str(s["path"])).name, s["path"])
+    return by_path, by_name, by_file
 
 
-def snap_to_sentences(start: float, end: float, transcript: dict | None, duration: float) -> tuple[float, float]:
-    """Move a cut so it begins where a sentence begins and ends where one ends."""
-    spans = sentence_spans(transcript)
-    if not spans:
-        return start, end
-    starts = [a for a, _ in spans if abs(a - start) <= 5.0]
-    new_start = min(starts, key=lambda a: abs(a - start)) if starts else start
-    ends = [b for _, b in spans if abs(b - end) <= 8.0 and b - new_start >= 3.0]
-    new_end = min(ends, key=lambda b: abs(b - end)) if ends else end
-    # a little air on both sides, without reaching into the neighbouring sentence
-    if starts:
-        prev_end = max((b for _, b in spans if b <= new_start), default=0.0)
-        new_start = max(prev_end, new_start - 0.12)
-    if ends:
-        next_start = min((a for a, _ in spans if a >= new_end), default=duration or new_end + 0.25)
-        new_end = min(next_start, new_end + 0.25)
-    if duration > 0:
-        new_end = min(new_end, duration)
-    return round(max(0.0, new_start), 2), round(new_end, 2)
+def _resolve_source_key(path, name, maps) -> str | None:
+    """Map a recorded source (path or display name) to the path of the video that is loaded now."""
+    by_path, by_name, by_file = maps
+    if path and path in by_path:
+        return path
+    if path and Path(str(path)).name in by_file:
+        return by_file[Path(str(path)).name]
+    if name and str(name) in by_name:
+        return by_name[str(name)]
+    return str(path) if path else None
 
 
-def snap_candidates_to_sentences(cands: list[dict], sources: list[dict]) -> int:
-    """Apply sentence snapping to every moment of every candidate. Returns moments that had no transcript."""
-    by_path = {s["path"]: s for s in sources}
-    missing = 0
-    for c in cands:
-        for m in c.get("moments") or []:
-            src = by_path.get(m.get("source")) or {}
-            tr = src.get("transcript")
-            if not (tr or {}).get("segments"):
-                missing += 1
+def clip_footage(cl: dict, maps=None) -> list[tuple[str, float, float, str]]:
+    """(source path, start, end, spoken text) for every piece of source footage a rendered clip is made of."""
+    maps = maps or _slot_maps()
+    meta = cl.get("meta") or {}
+    out: list[tuple[str, float, float, str]] = []
+    moments = meta.get("moments") or []
+    if moments:
+        for m in moments:
+            try:
+                a, b = float(m["start"]), float(m["end"])
+            except (KeyError, TypeError, ValueError):
                 continue
-            a, b = snap_to_sentences(float(m["start"]), float(m["end"]), tr, float(src.get("duration") or 0.0))
-            m["start"], m["end"] = a, b
-            m["text"] = normalize_english_subtitle_text(transcript_slice(tr, a, b))
-    return missing
+            key = _resolve_source_key(m.get("source"), m.get("source_name"), maps)
+            if key and b > a:
+                out.append((key, a, b, str(m.get("text") or "")))
+        return out
+    try:
+        off = float(meta.get("source_offset") or cl.get("source_offset") or 0.0)
+        a = float(meta.get("abs_start", float(cl.get("start", 0.0)) + off))
+        b = float(meta.get("abs_end", float(cl.get("end", 0.0)) + off))
+    except (TypeError, ValueError):
+        return out
+    key = _resolve_source_key(meta.get("source_path"), meta.get("source_video_name"), maps)
+    if meta.get("mode") in ("Manual Clip", "Quick Mode") and key and b > a:
+        out.append((key, a, b, str(meta.get("transcript_excerpt") or "")))
+    return out
+
+
+def ledger_rebuild_from_clips() -> int:
+    """Fold the footage of every rendered clip into the saved used-spots list. Never removes anything. Returns windows added."""
+    ss = st.session_state
+    maps = _slot_maps()
+    ignored = {str(p) for p in (ss.get("ledger_ignored_clips") or [])}
+    used: dict[str, list] = {}
+    for k, v in (ss.get("mix_used_windows") or {}).items():
+        used[k] = [list(iv) for iv in _norm_windows(v)]
+    added = 0
+    for cl in ss.get("clips") or []:
+        if str(cl.get("path")) in ignored:
+            continue
+        for key, a, b, _t in clip_footage(cl, maps):
+            if _covered(a, b, _merge_ivs(used.get(key, []))) < (b - a) - EPS_S:
+                used.setdefault(key, []).append([round(a, 2), round(b, 2)])
+                added += 1
+    ss["mix_used_windows"] = {k: [[round(a, 2), round(b, 2)] for a, b in _merge_ivs(v)] for k, v in used.items() if v}
+    return added
+
+
+def ledger_used_map() -> dict[str, list[list[float]]]:
+    """Merged used footage per source path (clips + saved list + older per-video lists)."""
+    ss = st.session_state
+    ledger_rebuild_from_clips()
+    sync_legacy_keys_to_active_video()
+    used: dict[str, list] = {k: list(v) for k, v in (ss.get("mix_used_windows") or {}).items()}
+    for sl in ss.get("source_videos") or []:
+        p = sl.get("path")
+        if p:
+            used.setdefault(p, []).extend(_norm_windows(sl.get("used_clip_windows") or []))
+    return {k: [[a, b] for a, b in _merge_ivs(v)] for k, v in used.items() if v}
+
+
+def ledger_used_texts(limit: int = 600) -> list[str]:
+    """Dialogue of every footage piece that rendered clips already used (for repeated-dialogue detection)."""
+    ss = st.session_state
+    maps = _slot_maps()
+    by_path = maps[0]
+    ignored = {str(p) for p in (ss.get("ledger_ignored_clips") or [])}
+    texts: list[str] = []
+    for cl in ss.get("clips") or []:
+        if str(cl.get("path")) in ignored:
+            continue
+        for key, a, b, txt in clip_footage(cl, maps):
+            if not txt.strip() and key in by_path:
+                txt = transcript_slice(by_path[key].get("transcript"), a, b)
+            if txt.strip():
+                texts.append(txt)
+    return texts[-limit:]
+
+
+def _owner_video_path(part_path: str | None) -> str | None:
+    """A manual clip may be cut from a 'broken part' file; its footage belongs to the full video that part came from."""
+    for sl in st.session_state.get("source_videos") or []:
+        if sl.get("path") == part_path:
+            return part_path
+        for bp in sl.get("broken_parts") or []:
+            if bp.get("path") == part_path:
+                return sl.get("path")
+    return part_path
+
+
+def ledger_record(moments: list[dict]) -> None:
+    """Remember footage a freshly rendered clip used."""
+    ss = st.session_state
+    used = dict(ss.get("mix_used_windows") or {})
+    for m in moments or []:
+        try:
+            used.setdefault(m["source"], []).append([round(float(m["start"]), 2), round(float(m["end"]), 2)])
+        except (KeyError, TypeError, ValueError):
+            continue
+    ss["mix_used_windows"] = {k: [[round(a, 2), round(b, 2)] for a, b in _merge_ivs(v)] for k, v in used.items() if v}
+
+
+def footage_stats() -> list[dict]:
+    """Per loaded video: duration, used / previewed ranges and fresh seconds. Light enough to run on every page view."""
+    ss = st.session_state
+    used = ledger_used_map()
+    offered = ss.get("mix_offered_windows") or {}
+    out = []
+    for sl in _mix_slots():
+        p = sl.get("path")
+        dur = float((sl.get("info") or {}).get("duration") or 0.0)
+        if not p or dur <= 0:
+            continue
+        lo = src_hook_skip_seconds(dur)
+        u = _merge_ivs(used.get(p, []))
+        o = _merge_ivs(offered.get(p, []))
+        out.append({
+            "name": str(sl.get("name") or Path(p).name), "path": p, "duration": dur, "min_start": lo,
+            "used": u, "offered": o,
+            "fresh_s": max(0.0, (dur - lo) - _covered(lo, dur, u)),
+            "usable_s": max(0.0, dur - lo),
+        })
+    return out
+
+
+def audit_clip_footage(clips: list[dict]) -> dict:
+    """Compare finished clips with each other: shared seconds of footage and repeated dialogue. Used by My Clips."""
+    maps = _slot_maps()
+    per = [(i, clip_footage(c, maps)) for i, c in enumerate(clips)]
+    shared: list[tuple[int, int, float]] = []
+    dialogue: list[tuple[int, int]] = []
+    for x in range(len(per)):
+        for y in range(x + 1, len(per)):
+            sec = 0.0
+            dup = False
+            for ka, a0, a1, ta in per[x][1]:
+                for kb, b0, b1, tb in per[y][1]:
+                    if ka == kb:
+                        sec += max(0.0, min(a1, b1) - max(a0, b0))
+                    if not dup and ta and tb and text_similarity(ta, tb) >= TEXT_DUP_AT:
+                        dup = True
+            if sec > EPS_S:
+                shared.append((per[x][0], per[y][0], round(sec, 1)))
+            if dup:
+                dialogue.append((per[x][0], per[y][0]))
+    within: list[int] = []
+    for i, items in per:
+        hit = False
+        for a in range(len(items)):
+            for b in range(a + 1, len(items)):
+                if items[a][0] == items[b][0] and items[a][1] < items[b][2] - EPS_S and items[a][2] > items[b][1] + EPS_S:
+                    hit = True
+        if hit:
+            within.append(i)
+    return {"shared": shared, "dialogue": dialogue, "within": within}
+
+
+def gate_candidates(cands: list[dict], sources: list[dict], used: dict, used_texts: list[str], target_s: float,
+                    allow_reuse: bool, smart_cuts: bool) -> int:
+    """Final duplicate check on a fresh plan: every clip is verified against used footage AND against the clips before it."""
+    if not cands:
+        return 0
+    eng = FootageEngine(sources, (), (), random.Random(uuid.uuid4().int), used=used, offered={},
+                        used_texts=used_texts, allow_reuse=allow_reuse, smart_cuts=smart_cuts)
+    run_used = {k: [list(iv) for iv in v] for k, v in (used or {}).items()}
+    run_texts = list(used_texts)
+    fixed = 0
+    for c in cands:
+        eng.set_ledger(run_used, {}, run_texts)
+        res = eng.verify(c.get("moments") or [], target_s)
+        if res["issues"]:
+            for mm in res["moments"]:
+                mm["text"] = normalize_english_subtitle_text(mm.get("text") or "")
+            c["moments"] = res["moments"]
+            c.setdefault("unique_notes", []).extend(res["issues"])
+            c["shortfall_s"] = res["shortfall_s"]
+            refresh_candidate_fields(c)
+            fixed += 1
+        for m in c.get("moments") or []:
+            run_used.setdefault(m["source"], []).append([m["start"], m["end"]])
+            if m.get("text"):
+                run_texts.append(m["text"])
+    return fixed
+
+
+def verify_before_render(moments: list[dict], target_s: float | None = None) -> dict:
+    """Run immediately before rendering one clip: checks it against what is really used right now."""
+    sources = _gather_sources()
+    if not sources:
+        return {"moments": list(moments or []), "issues": [], "replaced": 0, "dropped": 0, "shortfall_s": 0.0, "ok": True}
+    ss = st.session_state
+    eng = FootageEngine(sources, (), (), random.Random(uuid.uuid4().int), used=ledger_used_map(), offered={},
+                        used_texts=ledger_used_texts(), allow_reuse=bool(ss.get("allow_overlap_windows", False)),
+                        smart_cuts=bool(ss.get("smart_cuts", True)))
+    res = eng.verify(moments, target_s)
+    for mm in res["moments"]:
+        if not mm.get("text"):
+            mm["text"] = ""
+    return res
+
+
+def _gather_sources(progress=None) -> list[dict]:
+    out: list[dict] = []
+    slots = _mix_slots()
+    for n_i, sl in enumerate(slots):
+        p = sl.get("path")
+        if not p or not Path(p).exists():
+            continue
+        info = sl.get("info") or {}
+        dur = float(info.get("duration") or 0)
+        if dur <= 0:
+            try:
+                info = probe_video(p)
+                dur = float(info.get("duration") or 0)
+            except Exception:
+                continue
+        if dur < 0.8:
+            continue
+        has_audio = bool(info.get("has_audio", True))
+        name = sl.get("name") or Path(p).name
+        if progress:
+            progress(f"Scanning audio in {name} ({n_i + 1}/{len(slots)})...")
+        try:
+            energy = compute_energy_profile(p, dur, has_audio)
+        except Exception:
+            energy = None
+        if progress:
+            progress(f"Scanning motion in {name} ({n_i + 1}/{len(slots)})...")
+        try:
+            motion = compute_motion_profile(p, dur)
+        except Exception:
+            motion = None
+        out.append({
+            "path": p,
+            "name": name,
+            "duration": _floor1(dur),
+            "min_start": src_hook_skip_seconds(dur),
+            "energy": energy,
+            "motion": motion,
+            "transcript": sl.get("transcript"),
+            "has_audio": has_audio,
+        })
+    return out
 
 
 def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
@@ -4219,6 +5148,8 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
     mode="replan"   -> forget un-rendered picks, pick again (still avoids rendered clips)
     mode="pick_new" -> keep everything already shown, pick spots that were never shown
     mode="reset"    -> forget all used/offered spots and recipes, start over
+    Footage used by a rendered clip is never picked again (unless reuse is switched on), and the plan is
+    verified a second time before it is shown.
     """
     ss = st.session_state
     if mode == "reset":
@@ -4227,46 +5158,73 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
         ss["mix_signatures"] = []
         ss["used_clip_windows"] = []
         ss["offered_clip_windows"] = []
+        ss["ledger_ignored_clips"] = [str(c.get("path")) for c in (ss.get("clips") or []) if c.get("path")]
+        slots = []
+        for s in ss.get("source_videos") or []:
+            s = dict(s)
+            s["used_clip_windows"], s["offered_clip_windows"] = [], []
+            slots.append(s)
+        ss["source_videos"] = slots
     elif mode == "replan":
         ss["mix_offered_windows"] = {}
 
-    ensure_transcripts()   # word timing is needed to cut on whole sentences, even with subtitles off
-    with st.spinner("Scanning every loaded video (audio + motion + speech) for peak moments..."):
-        sources = _gather_sources()
-    if not sources:
+    try:
+        with st.status("Analysing your footage...", expanded=True) as status:
+            status.write("1/4 · Reading speech")
+            ensure_transcripts()   # word timing is needed to cut on whole sentences, even with subtitles off
+            status.write("2/4 · Scanning audio and motion")
+            sources = _gather_sources(progress=lambda msg: status.write(msg))
+            if not sources:
+                ss["auto_candidates"] = []
+                ss["plan_report"] = {"requested_clips": int(ss.get("auto_clip_count") or 2), "made": 0, "no_sources": True}
+                ss["plan_exhausted_for"] = _plan_key()
+                status.update(label="No usable video loaded", state="error", expanded=False)
+                return []
+
+            seconds = _clamp_secs(ss.get("auto_clip_seconds") or ss.get("desired_clip_seconds"), 30.0)
+            count = max(1, min(6, int(ss.get("auto_clip_count") or 2)))
+            mpc = max(0, min(12, int(ss.get("moments_per_clip") or 0)))
+            allow_reuse = bool(ss.get("allow_overlap_windows", False))
+            smart = bool(ss.get("smart_cuts", True))
+
+            status.write("3/4 · Choosing moments that have never been used")
+            used_all = ledger_used_map()
+            used = {s["path"]: used_all.get(s["path"], []) for s in sources}
+            used_texts = ledger_used_texts()
+            offered = {k: _dedupe_windows(v) for k, v in (ss.get("mix_offered_windows") or {}).items()}
+            avoid = {s["path"]: list(used.get(s["path"], [])) + list(offered.get(s["path"], [])) for s in sources}
+
+            cands, sigs, report = build_mixed_candidates(
+                brief=str(ss.get("brief") or ""),
+                sources=sources,
+                target_seconds=seconds,
+                clip_count=count,
+                target_platform=str(ss.get("target_platform_choice") or "YouTube + IG + Facebook"),
+                avoid=avoid,
+                seen_signatures=list(ss.get("mix_signatures") or []),
+                allow_overlap=allow_reuse,
+                analysis=ss.get("brief_analysis"),
+                custom_hook=str(ss.get("custom_hook_fallback") or ""),
+                force_custom_hook=bool(ss.get("force_custom_hook", False)) or bool(own_hook_text()),
+                title_offset=len(ss.get("clips") or []),
+                moments_per_clip=mpc,
+                order_mode=str(ss.get("moment_order") or ""),
+                used=used,
+                used_texts=used_texts,
+                smart_cuts=smart,
+            )
+            status.write("4/4 · Checking every clip for repeated footage and dialogue")
+            fixed = gate_candidates(cands, sources, used, used_texts, report.get("target_s") or seconds, allow_reuse, smart)
+            cands = [c for c in cands if c.get("moments")]
+            report["made"] = len(cands)
+            report["repaired_clips"] = fixed
+            report["no_transcript"] = [s["name"] for s in sources if not (s.get("transcript") or {}).get("segments")]
+            status.update(label=f"Plan ready · {len(cands)} clip(s) with no repeated footage", state="complete", expanded=False)
+    except Exception as exc:
+        st.error(f"Could not plan clips: {str(exc)[-400:]}")
         ss["auto_candidates"] = []
         return []
 
-    seconds = _clamp_secs(ss.get("auto_clip_seconds") or ss.get("desired_clip_seconds"), 30.0)
-    count = max(1, min(6, int(ss.get("auto_clip_count") or 2)))
-    mpc = max(0, min(12, int(ss.get("moments_per_clip") or 0)))
-
-    used = {k: _dedupe_windows(v) for k, v in (ss.get("mix_used_windows") or {}).items()}
-    offered = {k: _dedupe_windows(v) for k, v in (ss.get("mix_offered_windows") or {}).items()}
-    active_path = ss.get("source_video")
-    if active_path:
-        used[active_path] = _dedupe_windows(list(used.get(active_path, [])) + list(ss.get("used_clip_windows") or []))
-    avoid = {s["path"]: list(used.get(s["path"], [])) + list(offered.get(s["path"], [])) for s in sources}
-
-    cands, sigs = build_mixed_candidates(
-        brief=str(ss.get("brief") or ""),
-        sources=sources,
-        target_seconds=seconds,
-        clip_count=count,
-        target_platform=str(ss.get("target_platform_choice") or "YouTube + IG + Facebook"),
-        avoid=avoid,
-        seen_signatures=list(ss.get("mix_signatures") or []),
-        allow_overlap=bool(ss.get("allow_overlap_windows", False)),
-        analysis=ss.get("brief_analysis"),
-        custom_hook=str(ss.get("custom_hook_fallback") or ""),
-        force_custom_hook=bool(ss.get("force_custom_hook", False)) or bool(own_hook_text()),
-        title_offset=len(ss.get("clips") or []),
-        moments_per_clip=mpc,
-        order_mode=str(ss.get("moment_order") or ""),
-    )
-    if snap_candidates_to_sentences(cands, sources):
-        st.warning("No transcript for some footage, so clips may start or end mid-sentence. "
-                   "Set OPENAI_API_KEY, or choose exact times in the Manual Clipper.")
     plan_key = _plan_key()
     new_offered = {k: list(v) for k, v in offered.items()}
     for c in cands:
@@ -4276,6 +5234,8 @@ def refresh_auto_candidates(mode: str = "pick_new") -> list[dict]:
     ss["mix_offered_windows"] = {k: _dedupe_windows(v) for k, v in new_offered.items()}
     ss["mix_signatures"] = sigs[-300:]
     ss["auto_candidates"] = cands
+    ss["plan_report"] = report
+    ss["plan_exhausted_for"] = plan_key if len(cands) < count else None
     sync_legacy_keys_to_active_video()
     return cands
 
@@ -4770,6 +5730,10 @@ def init_state():
         "workspace_loaded_once": False,
         "last_saved_at": None,
         "allow_overlap_windows": False,
+        "smart_cuts": True,
+        "ledger_ignored_clips": [],
+        "plan_report": None,
+        "plan_exhausted_for": None,
         "mix_all_videos": True,
         "confirm_wipe_ws": False,
         "brief": "",
@@ -7299,6 +8263,11 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
     finally:
         for k, v in before.items():
             ss[k] = v
+    notes_q: list[str] = []
+    if len(cands) < int(count):
+        notes_q.append(f"Only enough unused footage for {len(cands)} of the {int(count)} clip(s) you asked for. "
+                       "Nothing was repeated. Add more video or shorten the clips.")
+    ss["_quick_notes"] = notes_q
 
     ws_dir = workspace_dir(ss.get("workspace_key", "default"))
     infos = {v.get("path"): (v.get("info") or {}) for v in ss.get("source_videos") or []}
@@ -7318,6 +8287,17 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
         out = ws_dir / f"{stem}.mp4"
         clean = ws_dir / f"{stem}_clean.mp4"
         try:
+            gate = verify_before_render(moments, seconds_planned)
+            if not gate["moments"]:
+                errors.append(f"Clip {number}: skipped, no unused footage left for it.")
+                continue
+            if gate["issues"]:
+                moments = gate["moments"]
+                cand["moments"] = moments
+                refresh_candidate_fields(cand)
+                seconds_planned = sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments)
+                ss.setdefault("_quick_notes", []).extend(gate["issues"])
+            source = moments[0]["source"]
             rules_begin_clip()
             hook = rules_localize_hook(typed_hook) if typed_hook else ""
             render_stitched_clip(
@@ -7343,10 +8323,7 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
             rec.setdefault("meta", {}).update(snapshot_preset_meta())
             rec["meta"]["wm_enabled"] = wm_active()
             ss["clips"] = list(ss.get("clips") or []) + [rec]
-            used = dict(ss.get("mix_used_windows") or {})
-            for m in moments:
-                used.setdefault(m["source"], []).append([round(float(m["start"]), 1), round(float(m["end"]), 1)])
-            ss["mix_used_windows"] = used
+            ledger_record(moments)
             made += 1
         except Exception as exc:
             out.unlink(missing_ok=True)
@@ -7395,6 +8372,8 @@ def render_quick_mode() -> None:
     if st.button("✂️ Make clips", type="primary", width="stretch", key="quick_go",
                  disabled=not (ss.get("source_videos") and ffmpeg_ready())):
         made, errors = quick_make_clips(seconds, int(count), mute)
+        for note in ss.pop("_quick_notes", []) or []:
+            st.warning(note)
         if made:
             st.success(f"Made {made} clip(s). Download below.")
         elif not errors:
@@ -8023,7 +9002,8 @@ def _job_defaults() -> dict:
         "voiceover_audio_path": None, "voiceover_audio_name": None, "voiceover_script_text": "",
         "caption_instructions": "", "custom_hook_fallback": "", "force_custom_hook": False,
         "pending_hook_banner_scope": None, "drive_parts": [], "cap_opt_msgs": [],
-        "hook_by_source": {}, "text_owner_id": None,
+        "hook_by_source": {}, "text_owner_id": None, "ledger_ignored_clips": [], "plan_report": None,
+        "plan_exhausted_for": None,
     }
 
 
@@ -8095,6 +9075,7 @@ def _cb_reclip_fresh() -> None:
         slots.append(s)
     ss["source_videos"] = slots
     ss["mix_used_windows"], ss["mix_offered_windows"], ss["mix_signatures"] = {}, {}, []
+    ss["ledger_ignored_clips"], ss["plan_report"], ss["plan_exhausted_for"] = [], None, None
     ss["go_ahead_clips"] = False
     ss["pending_hook_banner_scope"] = None
     if ss.get("nj_clear_rules", True):
@@ -9108,6 +10089,7 @@ def render_watch_theatre() -> None:
     m1.metric("Clips ready", len(valid))
     m2.metric("Total watch time", f"{int(total_secs // 60)}m {int(total_secs % 60)}s")
     m3.metric("With captions burned in", sum(1 for i in valid if (all_clips[i].get("meta") or {}).get("subtitles_burned_en")))
+    render_clip_audit(valid, all_clips)
 
     st.radio(
         "Choose a clip to watch", valid, horizontal=True, key="watch_clip_idx",
@@ -9202,6 +10184,8 @@ def render_watch_theatre() -> None:
                 else:
                     st.caption("Nothing written yet. Generate captions in **Edit & Export**.")
 
+    render_clip_compare(valid, all_clips)
+
     # every clip at a glance
     if len(valid) > 1:
         st.divider()
@@ -9227,6 +10211,220 @@ def render_watch_theatre() -> None:
                         st.caption(first_line[:90] or str(c.get("name", ""))[:90])
                         st.button("▶ Watch", key=f"watch_card_{i}", width="stretch",
                                   on_click=_cb_pick_watch_clip, args=(i,), disabled=(i == idx))
+
+
+# ----------------------------- DASHBOARD HELPERS (footage map · plan report · clip cards · compare) -----------------------------
+def render_footage_map(stats: list[dict], cands: list[dict] | None = None) -> None:
+    """One bar per loaded video: red = used by a rendered clip, amber = previewed, green = in the current plan."""
+    if not stats:
+        return
+    plan: dict[str, list] = {}
+    for c in cands or []:
+        for m in c.get("moments") or []:
+            plan.setdefault(m["source"], []).append((float(m["start"]), float(m["end"])))
+    rows = []
+    for s in stats:
+        dur = max(1.0, float(s["duration"]))
+
+        def seg(a: float, b: float, cls: str) -> str:
+            return f'<i class="{cls}" style="left:{100.0 * max(0.0, a) / dur:.3f}%;width:{max(0.25, 100.0 * (b - a) / dur):.3f}%"></i>'
+
+        bars = "".join(seg(a, b, "fm-seen") for a, b in s["offered"])
+        bars += "".join(seg(a, b, "fm-used") for a, b in s["used"])
+        bars += "".join(seg(a, b, "fm-plan") for a, b in _merge_ivs(plan.get(s["path"], [])))
+        pct = 100.0 * s["fresh_s"] / max(1.0, s["usable_s"])
+        rows.append(
+            f'<div class="fm-row"><div class="fm-head"><b>{html.escape(s["name"][:40])}</b>'
+            f'<span>{fmt_time(s["duration"])} · <b>{pct:.0f}%</b> unused ({s["fresh_s"]:.0f}s)</span></div>'
+            f'<div class="fm-track">{bars}</div></div>'
+        )
+    st.markdown(
+        '<div class="fm-wrap">' + "".join(rows)
+        + '<div class="fm-legend"><span><i class="fm-used"></i>Used in a clip</span>'
+          '<span><i class="fm-seen"></i>Previewed only</span><span><i class="fm-plan"></i>In the plan below</span>'
+          '<span><i class="fm-free"></i>Unused</span></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_plan_report(cands: list[dict], active_count: int) -> None:
+    ss = st.session_state
+    rep = ss.get("plan_report") or {}
+    if rep.get("no_sources"):
+        st.error("No usable video is loaded, so there is nothing to clip.")
+        return
+    asked = int(rep.get("requested_clips") or active_count)
+    made = len(cands)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Clips planned", f"{made} of {asked}")
+    m2.metric("Unused footage left", f"{float(rep.get('fresh_after_s') or 0.0):.0f}s")
+    m3.metric("Cuts", "Whole sentences" if any(c.get("cuts") == "sentence-aware" for c in cands) else "Timed")
+    m4.metric("Repeat check", "Passed" if made else "—")
+    if made < asked:
+        if made == 0:
+            st.error("There is no unused footage left that fits. Load more video, shorten the clips, or press **Reset Used Spots** to start over.")
+        else:
+            st.warning(
+                f"Only enough **unused** footage for **{made} full-length clip(s)** (you asked for {asked}). "
+                "Nothing was repeated to fill the gap. Load more video, lower the clip length or count, "
+                "or switch on **Allow reusing used footage**."
+            )
+    for c in cands:
+        if float(c.get("shortfall_s") or 0.0) > 0:
+            st.warning(f"**{c.get('title', 'A clip')}** is {float(c['shortfall_s']):.1f}s shorter than asked: that is all the unused footage that was left.")
+    if rep.get("no_transcript"):
+        st.info("No transcript for: " + ", ".join(str(n) for n in rep["no_transcript"])
+                + ". Cuts there follow audio pauses only, and repeated *speech* cannot be detected (repeated time ranges still are). "
+                  "Set OPENAI_API_KEY for sentence-aware cuts.")
+    if rep.get("repaired_clips"):
+        st.caption(f"🛡️ The final duplicate check repaired {rep['repaired_clips']} clip(s) before showing them.")
+
+
+def render_candidate_table(cands: list[dict]) -> None:
+    if len(cands) < 2:
+        return
+    rows = []
+    for i, c in enumerate(cands, 1):
+        ms = c.get("moments") or []
+        rows.append({
+            "Clip": f"#{i}",
+            "Length": f"{float(c.get('stitched_duration') or 0):.1f}s",
+            "Moments": len(ms),
+            "Videos": len(c.get("sources_used") or []),
+            "Strength": round(float(c.get("peak_score") or 0.0), 2),
+            "Footage": "✅ new" if c.get("unique_footage", True) and not c.get("relaxed") else "♻️ reused/previewed",
+            "Opens with": (ms[0].get("text") or "")[:60] if ms else "",
+        })
+    st.dataframe(rows, hide_index=True, width="stretch")
+
+
+def render_candidate_card(cand: dict, idx: int, exact_target_sec: float) -> None:
+    """A planned clip: badges, every moment with the words spoken, then its own hook / subtitle switches."""
+    moments = cand.get("moments") or []
+    stitched_sec = round(sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments), 1)
+    title = str(cand.get("title", f"Mix Stitch #{idx + 1}"))
+    new_footage = bool(cand.get("unique_footage", True)) and not cand.get("relaxed")
+    badges = [
+        f'<span class="cs-badge {"ok" if new_footage else "warn"}">{"✅ All-new footage" if new_footage else "♻️ Includes previewed/reused spots"}</span>',
+        f'<span class="cs-badge">{stitched_sec:.1f}s of {exact_target_sec:.1f}s asked</span>',
+        f'<span class="cs-badge">{len(moments)} moment{"s" if len(moments) != 1 else ""}</span>',
+        f'<span class="cs-badge">strength {float(cand.get("peak_score", 0.0)):.2f} · {html.escape(str(cand.get("confidence", "medium")))}</span>',
+    ]
+    if cand.get("cuts") == "sentence-aware":
+        badges.append('<span class="cs-badge ok">✂️ whole-sentence cuts</span>')
+    rows = []
+    for j, m in enumerate(moments, 1):
+        d = float(m["end"]) - float(m["start"])
+        said = html.escape((m.get("text") or "")[:140])
+        rows.append(
+            f'<div class="mrow"><span class="mn">{j}</span><div><b>{html.escape(str(m.get("source_name", ""))[:22])}</b> '
+            f'<code>{float(m["start"]):.1f}s – {float(m["end"]):.1f}s</code> <span class="muted">({d:.1f}s)</span>'
+            + (f'<div class="said">“{said}”</div>' if said else "") + "</div></div>"
+        )
+    with st.container(border=True):
+        st.markdown(f"**{html.escape(title)}**", unsafe_allow_html=True)
+        st.markdown("".join(badges), unsafe_allow_html=True)
+        st.markdown("".join(rows), unsafe_allow_html=True)
+        for note in cand.get("unique_notes") or []:
+            st.caption("🛡️ " + str(note))
+        if cand.get("moments_capped"):
+            st.caption(f"⚠️ Only {len(moments)} moment(s) fit this clip length (you asked for {cand.get('requested_moments')}).")
+        g_hook, g_subs = hook_wanted(), subs_wanted()
+        oc1, oc2 = st.columns(2)
+        with oc1:
+            cand["hook_on"] = bool(st.checkbox("🪝 Hook on this clip", value=g_hook,
+                                               key=f"c_hook_on_{cand.get('cid', idx)}_{int(g_hook)}"))
+        with oc2:
+            cand["subs_on"] = bool(st.checkbox("💬 Subtitles on this clip", value=g_subs,
+                                               key=f"c_subs_on_{cand.get('cid', idx)}_{int(g_subs)}"))
+        edited_hook = st.text_input(
+            f"Hook banner for {title} (edit anytime before stitching)",
+            value=own_hook_text() or cand.get("hook", ""),
+            max_chars=64,
+            key=cand_hook_key(cand, idx),
+            disabled=not cand["hook_on"],
+        )
+        cand["hook"] = edited_hook
+
+
+def render_clip_audit(valid: list[int], all_clips: list[dict]) -> None:
+    """Tell the user plainly whether any footage is repeated across (or inside) finished clips."""
+    if not valid:
+        return
+    res = audit_clip_footage([all_clips[i] for i in valid])
+    label = {n: valid[n] for n in range(len(valid))}
+    if not (res["shared"] or res["dialogue"] or res["within"]):
+        st.success("✅ Repeat check: no footage or dialogue is repeated inside or across these clips.")
+        return
+    lines = []
+    for a, b, sec in res["shared"]:
+        lines.append(f"Clip {label[a] + 1} and Clip {label[b] + 1} share {sec:.1f}s of the same footage.")
+    for a, b in res["dialogue"]:
+        lines.append(f"Clip {label[a] + 1} and Clip {label[b] + 1} contain the same spoken lines.")
+    for a in res["within"]:
+        lines.append(f"Clip {label[a] + 1} uses an overlapping time range twice.")
+    st.warning("⚠️ Repeat check found overlaps (clips made earlier, imported, or with reuse switched on):\n\n- " + "\n- ".join(lines[:12]))
+
+
+def render_clip_compare(valid: list[int], all_clips: list[dict]) -> None:
+    """Pick 2-3 clips and look at them side by side: players, length, structure and shared footage."""
+    ss = st.session_state
+    if len(valid) < 2:
+        return
+    with st.expander("🆚 Compare clips side by side", expanded=False):
+        pick = st.multiselect("Choose 2 or 3 clips", valid, default=valid[:2], max_selections=3,
+                              format_func=lambda i: f"Clip {i + 1}", key="cmp_pick")
+        if len(pick) < 2:
+            st.caption("Pick at least two clips.")
+            return
+        load_players = st.toggle("▶ Load video players", value=False, key="cmp_players",
+                                 help="Off shows still previews so the page stays fast; switch on to play them.")
+        maps = _slot_maps()
+        cols = st.columns(len(pick), gap="medium")
+        for col, i in zip(cols, pick):
+            c = all_clips[i]
+            meta = c.get("meta") or {}
+            with col:
+                with st.container(border=True):
+                    pth = Path(c["path"])
+                    if load_players:
+                        st.video(str(pth))
+                    else:
+                        poster = _clip_poster_bytes(str(pth), pth.stat().st_mtime)
+                        if poster:
+                            _show_image_wide(poster)
+                    dur = max(0.0, float(c.get("end", 0) or 0) - float(c.get("start", 0) or 0))
+                    pieces = clip_footage(c, maps)
+                    st.markdown(f"**Clip {i + 1}** · {dur:.1f}s · {c.get('aspect', '')}")
+                    st.caption(f"{len(meta.get('moments') or []) or 1} moment(s) · peak {float(meta.get('peak_score') or 0):.2f} · "
+                               f"hook: {str(meta.get('hook') or '—')[:40]}")
+                    for key, a, b, _t in pieces[:6]:
+                        st.caption(f"`{Path(str(key)).name[:18]}` {a:.1f}–{b:.1f}s")
+        res = audit_clip_footage([all_clips[i] for i in pick])
+        if res["shared"] or res["dialogue"]:
+            st.warning("These clips overlap: " + "; ".join(
+                [f"{pick[a] + 1}↔{pick[b] + 1} share {s:.1f}s" for a, b, s in res["shared"]]
+                + [f"{pick[a] + 1}↔{pick[b] + 1} repeat dialogue" for a, b in res["dialogue"]]))
+        else:
+            st.success("✅ These clips are made of completely different footage.")
+
+
+def render_dashboard_strip() -> None:
+    """Top-of-page status: what is loaded, what is made, how much footage is still unused."""
+    ss = st.session_state
+    try:
+        stats = footage_stats()
+    except Exception:
+        stats = []
+    usable = sum(s["usable_s"] for s in stats)
+    fresh = sum(s["fresh_s"] for s in stats)
+    clips_ready = sum(1 for c in (ss.get("clips") or []) if c.get("path") and Path(c["path"]).exists())
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Videos loaded", f"{len(ss.get('source_videos') or [])} / {MAX_SOURCE_VIDEOS}")
+    c2.metric("Clips ready", clips_ready)
+    c3.metric("Unused footage", f"{100.0 * fresh / usable:.0f}%" if usable else "—",
+              help="Share of your loaded video that no clip has used yet.")
+    c4.metric("Auto-save", "On" if ss.get("last_saved_at") or ss.get("source_videos") or ss.get("clips") else "Ready")
 
 
 # ----------------------------- HEADER & NAV -----------------------------
@@ -9291,6 +10489,7 @@ slots_now: list[dict] = list(st.session_state.get("source_videos") or [])
 
 render_new_job_panel()
 show_batch_report()
+render_dashboard_strip()
 
 with st.sidebar:
     st.title("STUDIO")
@@ -9724,7 +10923,14 @@ elif page == "Campaign & Auto-Clipper":
                 help="On: each clip takes moments from different videos. Off: only the active video is used.",
             )
         with top_c2:
-            st.checkbox("Allow reusing footage if videos are short", key="allow_overlap_windows")
+            st.checkbox(
+                "♻️ Allow reusing used footage", key="allow_overlap_windows",
+                help="Off (recommended): a moment is never used twice, inside one clip or across clips. "
+                     "On: when unused footage runs out, clips may reuse footage from other clips. A clip never repeats itself either way.")
+            st.checkbox(
+                "✂️ Smart cuts (whole sentences)", key="smart_cuts",
+                help="Starts and ends every moment on a sentence, keeps questions with their answers and trims dead air. "
+                     "Needs a transcript (OPENAI_API_KEY).")
 
         mp_c1, mp_c2 = st.columns([1.1, 1.0])
         with mp_c1:
@@ -9791,45 +10997,37 @@ elif page == "Campaign & Auto-Clipper":
 
         cands = list(st.session_state.auto_candidates or [])
         plan_now = _plan_key()
+        exhausted = st.session_state.get("plan_exhausted_for") == plan_now
         plan_ok = (
-            bool(cands)
-            and len(cands) == active_count
-            and all(c.get("plan_key") == plan_now for c in cands)
+            all(c.get("plan_key") == plan_now for c in cands)
             and all(c.get("cid") for c in cands)
             and all(c.get("moments") for c in cands)
+            and ((bool(cands) and len(cands) == active_count) or (exhausted and len(cands) <= active_count))
         )
         if not plan_ok:
             cands = refresh_auto_candidates("replan")
         cands = cands[:active_count]
 
+        render_plan_report(cands, active_count)
+        stats_now = footage_stats()
         used_map = st.session_state.get("mix_used_windows") or {}
         offered_map = st.session_state.get("mix_offered_windows") or {}
-        fresh_bits = []
-        for s_m in mix_slots_now:
-            d_m = float((s_m.get("info") or {}).get("duration") or 1.0)
-            wins = list(used_map.get(s_m["path"], [])) + list(offered_map.get(s_m["path"], []))
-            fresh_bits.append(100.0 * (1.0 - used_coverage_fraction(d_m, wins)))
-        fresh_pct = sum(fresh_bits) / max(1, len(fresh_bits))
-        st.caption(
-            f"🎯 Fresh footage left: **{fresh_pct:.0f}%** · every *Pick Different Peak Spots* click avoids spots already shown/rendered "
-            "and never repeats a clip recipe. Ranking uses audio loudness, on-screen motion, speech and brief keywords; "
-            "with no signal at all it guesses."
-        )
-
         n_used = sum(len(v) for v in used_map.values())
         n_shown = sum(len(v) for v in offered_map.values())
-        with st.expander(f"🗂️ Spot history ({n_used} rendered · {n_shown} shown)"):
-            st.caption("These time ranges are skipped on every new pick while fresh footage remains.")
-            for s_m in mix_slots_now:
+        with st.expander(f"🗺️ Footage map · {n_used} used range(s) · {n_shown} previewed", expanded=True):
+            render_footage_map(stats_now, cands)
+            st.caption("Used footage is skipped on every new pick. Press *Pick Different Peak Spots* to see other unused moments, "
+                       "or *Reset Used Spots* to start over.")
+            for s_m in stats_now:
                 u_l = _dedupe_windows(used_map.get(s_m["path"], []))
                 o_l = _dedupe_windows(offered_map.get(s_m["path"], []))
-                st.markdown(f"**{s_m.get('name', 'video')}**")
+                if u_l or o_l:
+                    st.markdown(f"**{html.escape(s_m['name'])}**")
                 if u_l:
-                    st.markdown("Rendered: " + " · ".join(f"`{a:.1f}–{b:.1f}s`" for a, b in sorted(u_l)[:60]))
+                    st.markdown("Used: " + " · ".join(f"`{a:.1f}–{b:.1f}s`" for a, b in sorted(u_l)[:60]))
                 if o_l:
-                    st.markdown("Shown, not rendered: " + " · ".join(f"`{a:.1f}–{b:.1f}s`" for a, b in sorted(o_l)[:60]))
-                if not u_l and not o_l:
-                    st.caption("No spots used yet.")
+                    st.markdown("Previewed, not rendered: " + " · ".join(f"`{a:.1f}–{b:.1f}s`" for a, b in sorted(o_l)[:60]))
+        render_candidate_table(cands)
 
         render_overlay_options("s3")
         render_src_hook_panel("s3", mix_slots_now)
@@ -9857,42 +11055,9 @@ elif page == "Campaign & Auto-Clipper":
             encode_preset = st.selectbox("Encode speed", ["ultrafast", "veryfast", "fast"], key="wf_encode_preset")
 
         for idx, cand in enumerate(cands):
-            moments = cand.get("moments") or []
-            if not moments:
+            if not (cand.get("moments") or []):
                 continue
-            stitched_sec = round(sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments), 1)
-            chain_str = "  ➜  ".join(
-                f"`{str(m.get('source_name', ''))[:14]}` {float(m['start']):.1f}s–{float(m['end']):.1f}s "
-                f"({round(float(m['end']) - float(m['start']), 1):.1f}s)"
-                for m in moments
-            )
-            st.info(
-                f"**{cand.get('title', f'Mix Stitch #{idx+1}')}** — Total: **{stitched_sec:.1f}s** (asked {exact_target_sec:.1f}s)\n\n"
-                f"Stitched spots: {chain_str}"
-            )
-            st.caption(f"Peak strength: **{float(cand.get('peak_score', 0.0)):.2f}** · confidence: **{cand.get('confidence', 'medium')}**")
-            if float(cand.get("overlap_with_others", 0.0)) > 0.35:
-                st.caption("⚠️ Your loaded footage is too short to make every clip fully different — add more video or lower clip length / clip count.")
-            if cand.get("moments_capped"):
-                st.caption(f"⚠️ Only {len(moments)} moment(s) fit this clip length (you asked for {cand.get('requested_moments')}).")
-            if cand.get("relaxed"):
-                st.caption("♻️ Most fresh footage is already used, so this pick reuses the least-used spots in a new combination.")
-            g_hook, g_subs = hook_wanted(), subs_wanted()
-            oc1, oc2 = st.columns(2)
-            with oc1:
-                cand["hook_on"] = bool(st.checkbox("🪝 Hook on this clip", value=g_hook,
-                                                   key=f"c_hook_on_{cand.get('cid', idx)}_{int(g_hook)}"))
-            with oc2:
-                cand["subs_on"] = bool(st.checkbox("💬 Subtitles on this clip", value=g_subs,
-                                                   key=f"c_subs_on_{cand.get('cid', idx)}_{int(g_subs)}"))
-            edited_hook = st.text_input(
-                f"Hook banner for {cand.get('title', f'Mix Stitch #{idx+1}')} (edit anytime before stitching)",
-                value=own_hook_text() or cand.get("hook", ""),
-                max_chars=64,
-                key=cand_hook_key(cand, idx),
-                disabled=not cand["hook_on"],
-            )
-            cand["hook"] = edited_hook
+            render_candidate_card(cand, idx, exact_target_sec)
 
         if st.button("⚡ Generate / Mix Clips in Section 3", type="primary", width="stretch", key="wf_extract_clips_btn"):
             save_named_checkpoint("Before Section 3 Stitch")
@@ -9929,6 +11094,24 @@ elif page == "Campaign & Auto-Clipper":
                 if not moments:
                     continue
                 clip_num_global = len(st.session_state.clips) + 1
+                status_slot.caption(f"Clip {idx + 1}/{len(cands)} · checking the footage for repeats...")
+                try:
+                    gate = verify_before_render(moments, float(cand.get("stitched_duration") or 0.0) or None)
+                except Exception as gate_exc:
+                    failed_msgs.append(f"Clip {clip_num_global}: footage check failed ({str(gate_exc)[-200:]}), so it was not rendered.")
+                    continue
+                for _iss in gate["issues"]:
+                    tally_msgs.append(f"Clip {clip_num_global}: {_iss}")
+                if not gate["moments"]:
+                    failed_msgs.append(f"Clip {clip_num_global}: skipped. All of its footage was already used and no unused footage is left. "
+                                       "Load more video, or switch on 'Allow reusing used footage'.")
+                    continue
+                if gate["issues"]:
+                    moments = gate["moments"]
+                    cand["moments"] = moments
+                    refresh_candidate_fields(cand)
+                if gate["shortfall_s"]:
+                    tally_msgs.append(f"Clip {clip_num_global}: {gate['shortfall_s']:.1f}s shorter than asked, because that is all the unused footage that was left.")
                 base_stem = f"{safe_name(cand.get('title', f'Mix_Stitch_{clip_num_global}'))}_stitch{clip_num_global}_{uuid.uuid4().hex[:4]}"
                 out_file = ws_dir / f"{base_stem}.mp4"
                 srt_file = ws_dir / f"{base_stem}.srt"
@@ -10007,10 +11190,7 @@ elif page == "Campaign & Auto-Clipper":
                     for _cn in st.session_state.pop("_clean_notes", []) or []:
                         tally_msgs.append(f"Clip {clip_num_global}: {_cn}")
 
-                    mu = dict(st.session_state.get("mix_used_windows") or {})
-                    for m in moments:
-                        mu.setdefault(m["source"], []).append([round(float(m["start"]), 1), round(float(m["end"]), 1)])
-                    st.session_state["mix_used_windows"] = mu
+                    ledger_record(moments)
 
                     try:
                         actual_sec = float(probe_video(str(out_file)).get("duration") or stitched_sec)
@@ -10265,8 +11445,11 @@ elif page == "Manual Clipper (Start → End)":
                             )
                         except Exception:
                             clean_out.unlink(missing_ok=True)
-                    st.session_state.used_clip_windows.append([round(start, 1), round(end, 1)])
+                    _owner = _owner_video_path(active_src_path)
+                    _abs_a, _abs_b = float(start) + float(src_offset_ed), float(end) + float(src_offset_ed)
+                    ledger_record([{"source": _owner, "start": _abs_a, "end": _abs_b}])
                     c_meta = {
+                        "source_path": _owner, "abs_start": _abs_a, "abs_end": _abs_b,
                         "mode": "Manual Clip",
                         "source_video_name": src_vid_name,
                         "title": clip_name,
