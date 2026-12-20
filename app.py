@@ -24,7 +24,16 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 APP_NAME = "ClipStream Studio"
-MAX_UPLOAD_MB = 2048
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(float(os.getenv(name, "") or default))))
+    except Exception:
+        return default
+
+
+# Upload ceiling the app enforces. Streamlit itself has its own server limit (server.maxUploadSize, 200 MB by default):
+# the sidebar "Storage" panel shows both and can write the config file that raises it.
+MAX_UPLOAD_MB = _env_int("CLIPSTREAM_MAX_UPLOAD_MB", 2048, 50, 20480)
 MAX_SOURCE_VIDEOS = 3
 MIN_CLIP_SECONDS = 3.0
 MAX_CLIP_SECONDS = 900.0
@@ -164,12 +173,16 @@ HOOK_FILLER_STARTERS = {
 }
 
 SMART_FIT = "Smart Fill (9:16 follows the action)"
+SMART_CROP = "Smart Crop (AI tracks faces & action)"
+MANUAL_CROP = "Manual Crop (pan / zoom / position)"
 FIT_MODES = [
+    SMART_CROP,
     SMART_FIT,
     "Fit All (Full Frame + Ambient Blur)",
     "Fit All (Pure Full Frame)",
     "Fill & Crop (9:16 Zoom)",
     "Letterbox Fit",
+    MANUAL_CROP,
 ]
 
 LOGO_WATERMARK_MODES = [
@@ -257,7 +270,7 @@ LS_KEYS = {
 LS_HEX_KEYS = ("ls_hook_text", "ls_hook_box", "ls_cap_text", "ls_cap_box", "ls_cap_hl")
 
 BASE_LOOK = {
-    "vertical_fit_mode": SMART_FIT, "logo_position": LOGO_POSITIONS[0], "logo_size_pct": 12.0,
+    "vertical_fit_mode": SMART_CROP, "logo_position": LOGO_POSITIONS[0], "logo_size_pct": 12.0,
     "logo_opacity": 90, "logo_watermark_mode": "Standard Corner (Subtle)",
     "caption_look": CAPTION_LOOKS[0], "onscreen_caption_size": 32,
     **STYLE_DEFAULTS,
@@ -404,7 +417,13 @@ def run_cmd(args: list[str], timeout: int | None = 300) -> subprocess.CompletedP
         # cap encoder threads: small hosts run out of memory when FFmpeg uses every core;
         # -nostdin stops FFmpeg from ever waiting on the terminal (a hung render on a server)
         flags = [f for f in ("-nostdin", "-hide_banner") if f not in args]
-        args = [args[0], *flags, *args[1:-1], "-threads", "2", args[-1]]
+        low_mem = []
+        if "-filter_threads" not in args:
+            low_mem += ["-filter_threads", "2", "-filter_complex_threads", "2"]   # bound memory used by big filter graphs
+        tail = ["-threads", "2"]
+        if "-max_muxing_queue_size" not in args and args[-1] != "-":
+            tail += ["-max_muxing_queue_size", "1024"]
+        args = [args[0], *flags, *low_mem, *args[1:-1], *tail, args[-1]]
     try:
         return subprocess.run(
             args,
@@ -640,6 +659,13 @@ def _atomic_write_json(target: Path, payload: dict) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
     tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        json.loads(tmp_path.read_text(encoding="utf-8"))      # never replace a good save with a broken one
+        if target.exists() and target.name == "workspace_state.json":
+            shutil.copy2(target, target.with_name("workspace_state.bak.json"))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     os.replace(tmp_path, target)
     return target
 
@@ -735,6 +761,10 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = list(_v) if isinstance(_v, list) else _v
     payload["hook_by_source"] = dict(st.session_state.get("hook_by_source") or {})
     payload["text_owner_id"] = st.session_state.get("text_owner_id")
+    for k, dv in REFRAME_DEFAULTS.items():
+        payload[k] = st.session_state.get(k, dv)
+    for k, dv in STUDIO_STATE_KEYS.items():
+        payload[k] = json.loads(json.dumps(st.session_state.get(k, dv), default=str))
     return payload
 
 
@@ -805,11 +835,22 @@ def apply_state_payload(data: dict) -> bool:
         st.session_state.pop(_k, None)
 
     if st.session_state.get("vertical_fit_mode") not in FIT_MODES:
-        st.session_state["vertical_fit_mode"] = SMART_FIT
+        st.session_state["vertical_fit_mode"] = SMART_CROP
     if st.session_state.get("logo_watermark_mode") not in LOGO_WATERMARK_MODES:
         st.session_state["logo_watermark_mode"] = "Standard Corner (Subtle)"
     if st.session_state.get("logo_position") not in LOGO_POSITIONS:
         st.session_state["logo_position"] = LOGO_POSITIONS[0]
+    for _rk, _rv in REFRAME_DEFAULTS.items():
+        if st.session_state.get(_rk) is None:
+            st.session_state[_rk] = _rv
+    if st.session_state.get("reframe_smoothness") not in REFRAME_SMOOTHNESS:
+        st.session_state["reframe_smoothness"] = "Balanced"
+    if not isinstance(st.session_state.get("timeline_state"), dict):
+        st.session_state["timeline_state"] = {}
+    st.session_state["export_results"] = [r for r in (st.session_state.get("export_results") or [])
+                                          if isinstance(r, dict) and r.get("path") and Path(r["path"]).exists()]
+    st.session_state.pop("_reframe_cache", None)
+    st.session_state.pop("_qc_cache", None)
     if st.session_state.get("caption_look") not in CAPTION_LOOKS:
         st.session_state["caption_look"] = CAPTION_LOOKS[0]
     if st.session_state.get("moment_order") not in MOMENT_ORDERS:
@@ -918,11 +959,15 @@ def apply_state_payload(data: dict) -> bool:
 
 
 def load_state_from_file(json_file: Path) -> bool:
-    if not json_file.exists():
-        return False
-    try:
-        data = json.loads(json_file.read_text(encoding="utf-8"))
-    except Exception:
+    data = None
+    for cand in (json_file, json_file.with_name("workspace_state.bak.json") if json_file.name == "workspace_state.json" else None):
+        if cand and Path(cand).exists():
+            try:
+                data = json.loads(Path(cand).read_text(encoding="utf-8"))
+                break
+            except Exception:
+                data = None      # damaged file: fall back to the previous good copy
+    if data is None:
         return False
     return apply_state_payload(data)
 
@@ -1267,21 +1312,29 @@ def save_upload(uploaded, suffix: str | None = None, show_progress: bool = False
     denom = max(1, raw_size)
 
     bar = st.progress(0, text="Loading file to disk: 0%") if show_progress else None
+    if raw_size > MAX_UPLOAD_MB * 1048576:
+        raise RuntimeError(f"File is {raw_size / 1048576:.0f} MB; the limit is {MAX_UPLOAD_MB} MB (set CLIPSTREAM_MAX_UPLOAD_MB to change it).")
     uploaded.seek(0)
-    with path.open("wb") as handle:
-        while True:
-            chunk = uploaded.read(chunk_size)
-            if not chunk:
-                break
-            handle.write(chunk)
-            written += len(chunk)
-            pct = min(100, int((written / denom) * 100)) if raw_size > 0 else 50
-            if bar is not None and (pct >= last_pct + 5 or pct == 100):
-                last_pct = pct
-                bar.progress(
-                    pct,
-                    text=f"Loading file to disk: {pct}% ({written / (1024*1024):.1f} MB)",
-                )
+    try:
+        with path.open("wb") as handle:
+            while True:
+                chunk = uploaded.read(chunk_size)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                written += len(chunk)
+                if written > MAX_UPLOAD_MB * 1048576:
+                    raise RuntimeError(f"Upload is over the {MAX_UPLOAD_MB} MB limit.")
+                pct = min(100, int((written / denom) * 100)) if raw_size > 0 else 50
+                if bar is not None and (pct >= last_pct + 5 or pct == 100):
+                    last_pct = pct
+                    bar.progress(
+                        pct,
+                        text=f"Loading file to disk: {pct}% ({written / (1024*1024):.1f} MB)",
+                    )
+    except Exception:
+        path.unlink(missing_ok=True)       # never leave a half-written file eating the disk
+        raise
     if bar is not None:
         bar.progress(100, text="File loaded to disk: 100%")
     gc.collect()
@@ -3818,6 +3871,406 @@ def motion_focus_x(video_path: str, start: float, end: float, box=None) -> float
         return 0.5
 
 
+# ----------------------------- SMART 9:16 REFRAMING ENGINE -----------------------------
+# Replaces the blind centre-crop. A low-resolution scan of the clip (streamed from FFmpeg one frame at a time,
+# never the whole video in memory) finds faces / people (OpenCV, when installed), hands and fast-moving regions
+# (motion + skin tone) and a "visual focus" map. The crop window then follows that focus with damping:
+# a dead-zone (no jitter), a speed limit (no whip-pans), eased keyframes and a fixed zoom (no sudden zooms).
+# If the important content cannot fit inside a 9:16 window the engine switches to a blurred-background fit.
+try:
+    import cv2 as _cv2          # optional: faces / people. Without it the engine tracks motion + focus only.
+except Exception:               # pragma: no cover
+    _cv2 = None
+
+REFRAME_SMOOTHNESS = {          # name -> (max speed in source-widths/s, follow strength, dead-zone as share of the window)
+    "Cinematic (slowest, smoothest)": (0.16, 1.1, 0.16),
+    "Balanced": (0.28, 2.0, 0.10),
+    "Responsive (fast action)": (0.50, 3.5, 0.06),
+}
+REFRAME_DEFAULTS = {
+    "reframe_smoothness": "Balanced",
+    "reframe_safe_margin": 8,          # % of the window kept free around faces / key action
+    "reframe_subject": "Auto (faces, people, action)",
+    "reframe_auto_fallback": True,
+    "reframe_zoom": 1.0,               # extra tightening on top of the fill crop (1.0 = none)
+    "manual_crop_x": 50, "manual_crop_y": 40, "manual_crop_zoom": 1.0,
+    "manual_pan_on": False, "manual_crop_x2": 50,
+}
+REFRAME_SUBJECTS = ["Auto (faces, people, action)", "Faces & people first", "Action / gameplay (motion)", "Centre only"]
+STATE_FIELDS += list(REFRAME_DEFAULTS.keys())
+
+_CV_CACHE: dict = {}
+
+
+def _cv_detectors() -> dict:
+    """Load the OpenCV face / people detectors once. Missing OpenCV or model files simply disable that detector."""
+    if _CV_CACHE:
+        return _CV_CACHE
+    _CV_CACHE["ok"] = False
+    if _cv2 is None:
+        return _CV_CACHE
+    try:
+        base = getattr(getattr(_cv2, "data", None), "haarcascades", "") or ""
+        for name, fn in (("face", "haarcascade_frontalface_default.xml"), ("profile", "haarcascade_profileface.xml")):
+            p = Path(base) / fn if base else None
+            if p and p.exists():
+                c = _cv2.CascadeClassifier(str(p))
+                if not c.empty():
+                    _CV_CACHE[name] = c
+        try:
+            hog = _cv2.HOGDescriptor()
+            hog.setSVMDetector(_cv2.HOGDescriptor_getDefaultPeopleDetector())
+            _CV_CACHE["hog"] = hog
+        except Exception:
+            pass
+        _CV_CACHE["ok"] = bool(_CV_CACHE.get("face") or _CV_CACHE.get("hog"))
+    except Exception:
+        _CV_CACHE["ok"] = False
+    return _CV_CACHE
+
+
+def reframe_engine_status() -> str:
+    det = _cv_detectors()
+    if det.get("ok"):
+        bits = [n for n in ("face", "profile", "hog") if det.get(n) is not None]
+        return "Faces & people detection: ON (" + ", ".join(
+            {"face": "faces", "profile": "side faces", "hog": "full-body people"}[b] for b in bits) + ")"
+    return ("Faces & people detection: OFF (OpenCV not installed). Motion / hands / focus tracking is still active. "
+            "Add `opencv-python-headless` to requirements.txt to switch face tracking on.")
+
+
+def _scan_frames(video_path: str, start: float, end: float, box, sw: int, sh: int, max_frames: int = 160):
+    """Stream a few low-res RGB frames from FFmpeg. Returns (frames[n,sh,sw,3] uint8, fps)."""
+    import numpy as np
+    dur = max(0.5, float(end) - float(start))
+    fps = max(0.5, min(4.0, max_frames / dur))
+    crop = f"crop={box[0]}:{box[1]}:{box[2]}:{box[3]}," if box else ""
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0.0, float(start)):.2f}", "-t", f"{dur:.2f}",
+           "-i", str(video_path), "-an", "-sn", "-vf", f"{crop}fps={fps:.3f},scale={sw}:{sh}:flags=fast_bilinear,format=rgb24",
+           "-f", "rawvideo", "-"]
+    fb = sw * sh * 3
+    frames = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        t0 = time.time()
+        while len(frames) < max_frames + 4:
+            buf = proc.stdout.read(fb)
+            if not buf or len(buf) < fb:
+                break
+            frames.append(np.frombuffer(buf, dtype=np.uint8).reshape(sh, sw, 3).copy())
+            if time.time() - t0 > 90:
+                break
+    finally:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.stdout.close()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    if not frames:
+        return np.zeros((0, sh, sw, 3), dtype=np.uint8), fps
+    return np.stack(frames), fps
+
+
+def _weighted_focus(points):
+    """points: [(x, y, weight)] in 0..1 -> (x, y) or None."""
+    tw = sum(p[2] for p in points)
+    if tw <= 1e-6:
+        return None
+    return (sum(p[0] * p[2] for p in points) / tw, sum(p[1] * p[2] for p in points) / tw)
+
+
+def analyse_subjects(frames, subject_mode: str = REFRAME_DEFAULTS["reframe_subject"]) -> dict:
+    """Per-frame focus (x,y), important-region extents (lo,hi) and which cues were found."""
+    import numpy as np
+    n = len(frames)
+    out = {"fx": np.full(n, np.nan), "fy": np.full(n, np.nan), "lo": np.full(n, np.nan), "hi": np.full(n, np.nan),
+           "faces": 0, "people": 0, "motion": 0, "n": n}
+    if n == 0:
+        return out
+    sh, sw = frames.shape[1], frames.shape[2]
+    gray = (frames[..., 0] * 0.299 + frames[..., 1] * 0.587 + frames[..., 2] * 0.114).astype(np.float32)
+    det = _cv_detectors() if subject_mode != "Action / gameplay (motion)" and subject_mode != "Centre only" else {}
+    use_faces = bool(det.get("ok"))
+    face_step = max(1, n // 40)
+    xs_grid = (np.arange(sw, dtype=np.float32) + 0.5) / sw
+    ys_grid = (np.arange(sh, dtype=np.float32) + 0.5) / sh
+    for i in range(n):
+        pts = []            # (x, y, weight)
+        ext = []            # (lo, hi) important regions
+        # ---- faces / people ----
+        if use_faces and i % face_step == 0:
+            try:
+                scale_up = max(1, int(round(320.0 / sw)))
+                g8 = gray[i].astype(np.uint8)
+                if scale_up > 1:
+                    g8 = _cv2.resize(g8, (sw * scale_up, sh * scale_up), interpolation=_cv2.INTER_LINEAR)
+                g8 = _cv2.equalizeHist(g8)
+                gh, gw = g8.shape[:2]
+                found = []
+                for key in ("face", "profile"):
+                    c = det.get(key)
+                    if c is not None:
+                        r = c.detectMultiScale(g8, scaleFactor=1.12, minNeighbors=5, minSize=(max(14, gw // 28), max(14, gw // 28)))
+                        found += [tuple(map(float, b)) for b in (r if len(r) else [])]
+                for (x, y, w, h) in found:
+                    pts.append(((x + w / 2) / gw, (y + h / 2) / gh, 4.0 + 6.0 * min(1.0, w / (gw * 0.25))))
+                    ext.append((max(0.0, x / gw - 0.02), min(1.0, (x + w) / gw + 0.02)))
+                    out["faces"] += 1
+                if not found and det.get("hog") is not None and gw >= 240:
+                    rects, ws = det["hog"].detectMultiScale(g8, winStride=(8, 8), padding=(8, 8), scale=1.07)
+                    for (x, y, w, h), sc in zip(rects, ws if len(ws) else []):
+                        if float(sc) > 0.3:
+                            pts.append(((x + w / 2) / gw, (y + h * 0.3) / gh, 3.0))
+                            ext.append((max(0.0, x / gw), min(1.0, (x + w) / gw)))
+                            out["people"] += 1
+            except Exception:
+                pass
+        # ---- motion: hands, gameplay, anything that is moving ----
+        if i > 0 and subject_mode != "Centre only":
+            d = np.abs(gray[i] - gray[i - 1])
+            d = np.where(d > 14.0, d, 0.0)
+            tot = float(d.sum())
+            if tot > 0.002 * sw * sh * 255:
+                col = d.sum(axis=0)
+                row = d.sum(axis=1)
+                cx = float((col * xs_grid).sum() / col.sum())
+                cy = float((row * ys_grid).sum() / row.sum())
+                wmot = 1.2 if subject_mode == "Action / gameplay (motion)" else 0.9
+                pts.append((cx, cy, wmot * min(3.0, 0.5 + tot / (sw * sh * 255 * 0.02))))
+                out["motion"] += 1
+                # fast-moving skin tone = hands
+                try:
+                    f = frames[i].astype(np.int16)
+                    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+                    skin = (r > 95) & (g > 40) & (b > 20) & (r > g) & (r > b) & ((r - g) > 15) & (d > 0)
+                    if skin.sum() > 0.003 * sw * sh:
+                        sc_x = float((skin.sum(axis=0) * xs_grid).sum() / skin.sum())
+                        sc_y = float((skin.sum(axis=1) * ys_grid).sum() / skin.sum())
+                        pts.append((sc_x, sc_y, 1.2))
+                except Exception:
+                    pass
+        # ---- visual focus (edge density) for still scenes / products ----
+        if not pts and subject_mode != "Centre only":
+            gx = np.abs(np.diff(gray[i], axis=1))
+            col = gx.sum(axis=0)
+            if float(col.sum()) > 1e-3:
+                k = np.ones(max(3, sw // 10)) / max(3, sw // 10)
+                col = np.convolve(col, k, mode="same") + 1e-6
+                col = col ** 2
+                col = col * (1.0 - 0.5 * np.abs(xs_grid[:-1] - 0.5))
+                cx = float((col * xs_grid[:-1]).sum() / col.sum())
+                pts.append((0.5 * 0.4 + 0.6 * cx, 0.45, 0.4))
+        fc = _weighted_focus(pts)
+        if fc:
+            out["fx"][i], out["fy"][i] = fc
+        if ext:
+            out["lo"][i] = min(e[0] for e in ext)
+            out["hi"][i] = max(e[1] for e in ext)
+    return out
+
+
+def _fill_nan(a):
+    import numpy as np
+    a = np.array(a, dtype=float)
+    idx = np.where(~np.isnan(a))[0]
+    if len(idx) == 0:
+        return a, False
+    for i in range(len(a)):
+        if np.isnan(a[i]):
+            j = idx[np.argmin(np.abs(idx - i))]
+            a[i] = a[j]
+    return a, True
+
+
+def smooth_crop_path(an: dict, fps: float, window_frac: float, smoothness: str, safe_margin_pct: float) -> dict:
+    """Turn raw per-frame focus into a damped, jitter-free list of crop-centre keyframes."""
+    import numpy as np
+    vmax, follow, dz_share = REFRAME_SMOOTHNESS.get(smoothness, REFRAME_SMOOTHNESS["Balanced"])
+    n = int(an["n"])
+    wf = max(0.05, min(1.0, float(window_frac)))
+    m = max(0.0, min(0.3, float(safe_margin_pct) / 100.0))
+    fx, has = _fill_nan(an["fx"])
+    if not has:
+        return {"kf": [(0.0, 0.5)], "has_signal": False, "coverage": 1.0, "unfit": 0.0, "wf": wf}
+    # median filter: one wrong detection can never drag the camera
+    k = 5 if n >= 5 else 1
+    pad = k // 2
+    padded = np.pad(fx, pad, mode="edge")
+    med = np.array([np.median(padded[i:i + k]) for i in range(n)])
+    lo_raw, hi_raw = an["lo"], an["hi"]
+    # target = focus, nudged so faces keep their safe margin inside the window
+    target = med.copy()
+    unfit = 0
+    have_ext = 0
+    half = 0.5 * wf
+    for i in range(n):
+        lo, hi = lo_raw[i], hi_raw[i]
+        if np.isnan(lo) or np.isnan(hi):
+            continue
+        have_ext += 1
+        room = (1.0 - 2.0 * m) * wf
+        if (hi - lo) > room:
+            unfit += 1
+            target[i] = 0.5 * (lo + hi)
+        else:
+            lo_c = hi - (0.5 - m) * wf
+            hi_c = lo + (0.5 - m) * wf
+            target[i] = min(max(target[i], lo_c), hi_c) if lo_c <= hi_c else 0.5 * (lo + hi)
+    unfit_ratio = (unfit / have_ext) if have_ext else 0.0
+    # damped follower on a fixed 10 Hz clock
+    dur = (n - 1) / fps if n > 1 else 0.0
+    tgrid = np.arange(0.0, max(dur, 0.1) + 1e-6, 0.1)
+    tsrc = np.arange(n) / fps
+    tgt = np.interp(tgrid, tsrc, target)
+    pos = np.empty_like(tgt)
+    cur = float(np.clip(np.median(tgt[: min(len(tgt), 10)]), half, 1.0 - half)) if wf < 1.0 else 0.5
+    dz = dz_share * wf
+    for i, tv in enumerate(tgt):
+        diff = float(tv) - cur
+        if abs(diff) > dz:
+            step = np.sign(diff) * min(abs(diff) - dz * 0.5, 0.1 * vmax, abs(diff) * follow * 0.1)
+            cur += step
+        cur = float(np.clip(cur, half, 1.0 - half))
+        pos[i] = cur
+    # round the corners (about 1 s moving average)
+    kk = 9
+    pp = np.pad(pos, kk // 2, mode="edge")
+    pos = np.convolve(pp, np.ones(kk) / kk, mode="valid")[: len(pos)]
+    pos = np.clip(pos, half, 1.0 - half)
+    # coverage: how often the faces / key action stay inside the safe window
+    inside = 0
+    for i in range(n):
+        lo, hi = lo_raw[i], hi_raw[i]
+        if np.isnan(lo) or np.isnan(hi):
+            continue
+        c = float(np.interp(i / fps, tgrid, pos))
+        inside += int(lo >= c - half and hi <= c + half)
+    coverage = (inside / have_ext) if have_ext else 1.0
+    # keyframes at ~2 Hz, dropping ones that do not change the path
+    kf = []
+    if wf >= 0.999:
+        kf = [(0.0, 0.5)]
+    else:
+        step_n = 5
+        last_v = None
+        for j in range(0, len(tgrid), step_n):
+            v = (float(pos[j]) - half) / (1.0 - wf)
+            if last_v is None or abs(v - last_v) > 0.004 or j + step_n >= len(tgrid):
+                kf.append((round(float(tgrid[j]), 2), round(float(np.clip(v, 0.0, 1.0)), 4)))
+                last_v = v
+        if len(kf) > 40:
+            idx = np.linspace(0, len(kf) - 1, 40).astype(int)
+            kf = [kf[i] for i in idx]
+        if len(kf) == 1:
+            kf.append((round(float(tgrid[-1]) + 0.1, 2), kf[0][1]))
+    fy_arr, fy_ok = _fill_nan(an["fy"])
+    fy = float(np.clip(np.median(fy_arr), 0.0, 1.0)) if fy_ok else 0.4
+    return {"kf": kf, "has_signal": True, "coverage": round(coverage, 3), "unfit": round(unfit_ratio, 3), "wf": wf, "fy": fy}
+
+
+def _kf_expr(kf: list[tuple[float, float]]) -> str:
+    """FFmpeg expression of t: eased (smoothstep) interpolation between keyframes."""
+    if not kf:
+        return "0.5"
+    if len(kf) == 1 or all(abs(v - kf[0][1]) < 1e-4 for _, v in kf):
+        return f"{kf[0][1]:.4f}"
+    expr = f"{kf[-1][1]:.4f}"
+    for (t0, v0), (t1, v1) in reversed(list(zip(kf[:-1], kf[1:]))):
+        dt = max(0.05, t1 - t0)
+        if abs(v1 - v0) < 1e-4:
+            seg = f"{v0:.4f}"
+        else:
+            u = f"((t-{t0:.2f})/{dt:.2f})"
+            seg = f"({v0:.4f}+({v1 - v0:.4f})*{u}*{u}*(3-2*{u}))"
+        expr = f"if(lt(t,{t1:.2f}),{seg},{expr})"
+    return f"if(lt(t,{kf[0][0]:.2f}),{kf[0][1]:.4f},{expr})"
+
+
+def _src_dims_for_plan(source: str, box, src_w: int, src_h: int) -> tuple[int, int]:
+    if box:
+        return int(box[0]), int(box[1])
+    return int(src_w or 0), int(src_h or 0)
+
+
+def plan_reframe(source: str, start: float, end: float, cw: int, ch: int, out_w: int, out_h: int,
+                 box=None, mode: str | None = None) -> dict:
+    """Decide how to turn this stretch of footage into the target shape. Cached by what it depends on."""
+    ss = st.session_state
+    mode = mode or SMART_CROP
+    cfg = {k: ss.get(k, v) for k, v in REFRAME_DEFAULTS.items()}
+    try:
+        stt = Path(source).stat()
+        sig = (str(source), round(stt.st_mtime), stt.st_size)
+    except Exception:
+        sig = (str(source), 0, 0)
+    key = json.dumps([sig, round(float(start), 1), round(float(end), 1), box, out_w, out_h, mode,
+                      cfg["reframe_smoothness"], cfg["reframe_safe_margin"], cfg["reframe_subject"],
+                      cfg["reframe_auto_fallback"], cfg["reframe_zoom"], cfg["manual_crop_x"], cfg["manual_crop_y"],
+                      cfg["manual_crop_zoom"], cfg["manual_pan_on"], cfg["manual_crop_x2"]], default=str)
+    cache = ss.setdefault("_reframe_cache", {})
+    if key in cache:
+        return cache[key]
+    cw, ch = max(2, int(cw or 1280)), max(2, int(ch or 720))
+    tgt_ar, src_ar = out_w / float(out_h), cw / float(ch)
+    plan = {"mode": "crop", "kf": [(0.0, 0.5)], "fy": 0.4, "zoom": 1.0, "note": "", "has_signal": False}
+    try:
+        if mode == MANUAL_CROP:
+            z = max(1.0, min(4.0, float(cfg["manual_crop_zoom"])))
+            x1 = max(0.0, min(1.0, float(cfg["manual_crop_x"]) / 100.0))
+            x2 = max(0.0, min(1.0, float(cfg["manual_crop_x2"]) / 100.0)) if cfg["manual_pan_on"] else x1
+            dur = max(0.5, float(end) - float(start))
+            plan.update(kf=[(0.0, x1), (dur, x2)] if x2 != x1 else [(0.0, x1)], fy=max(0.0, min(1.0, float(cfg["manual_crop_y"]) / 100.0)),
+                        zoom=z, note="Manual crop" + (f" (pan {x1 * 100:.0f}% → {x2 * 100:.0f}%)" if x2 != x1 else ""), has_signal=True)
+        elif cfg["reframe_subject"] == "Centre only" or abs(src_ar - tgt_ar) / tgt_ar < 0.03:
+            plan.update(note="Centred (picture already the target shape)" if abs(src_ar - tgt_ar) / tgt_ar < 0.03 else "Centred")
+        else:
+            zoom = max(1.0, min(2.0, float(cfg["reframe_zoom"])))
+            wf = min(1.0, (tgt_ar / src_ar) / zoom) if src_ar > tgt_ar else 1.0
+            sw = 192
+            sh = max(36, int(round(sw * ch / cw / 2)) * 2)
+            sh = min(sh, 360)
+            frames, fps = _scan_frames(source, start, end, box, sw, sh)
+            an = analyse_subjects(frames, cfg["reframe_subject"])
+            sm = smooth_crop_path(an, fps, wf, cfg["reframe_smoothness"], cfg["reframe_safe_margin"])
+            plan.update(kf=sm["kf"], fy=sm.get("fy", 0.4), zoom=zoom, has_signal=sm["has_signal"],
+                        coverage=sm.get("coverage"), unfit=sm.get("unfit"), faces=an["faces"], people=an["people"],
+                        motion=an["motion"])
+            cues = []
+            if an["faces"]:
+                cues.append(f"{an['faces']} face hit(s)")
+            if an["people"]:
+                cues.append(f"{an['people']} person hit(s)")
+            if an["motion"]:
+                cues.append("motion tracked")
+            plan["note"] = "Smart crop · " + (", ".join(cues) if cues else "no clear subject, kept centred")
+            if (cfg["reframe_auto_fallback"] and wf < 0.999 and sm["has_signal"]
+                    and (sm["unfit"] > 0.35 or (an["faces"] + an["people"] > 0 and sm["coverage"] < 0.6))):
+                plan.update(mode="blur", note="Auto-switched to Blurred Background: the faces / key action are wider than a 9:16 window, "
+                                              "so cropping would have cut them off.")
+    except Exception as exc:   # never let analysis break a render
+        plan.update(mode="crop", kf=[(0.0, 0.5)], note=f"Centred (analysis skipped: {str(exc)[:80]})")
+    cache[key] = plan
+    if len(cache) > 300:
+        for k0 in list(cache)[:100]:
+            cache.pop(k0, None)
+    return plan
+
+
+def build_reframe_filter(in_label: str, out_label: str, out_w: int, out_h: int, plan: dict) -> str:
+    """scale-to-cover (+ optional zoom) then a crop whose x follows the damped keyframes."""
+    z = max(1.0, float(plan.get("zoom") or 1.0))
+    sw, sh = int(round(out_w * z / 2)) * 2, int(round(out_h * z / 2)) * 2
+    fx = _kf_expr(plan.get("kf") or [(0.0, 0.5)])
+    fy = max(0.0, min(1.0, float(plan.get("fy", 0.4))))
+    # faces sit in the upper part of the frame: bias vertical placement a little towards the top when we have to choose
+    return (f"[{in_label}]scale={sw}:{sh}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={out_w}:{out_h}:x='(iw-ow)*({fx})':y='(ih-oh)*{fy:.3f}',setsar=1[{out_label}]")
+
+
 def build_frame_stage_filter(
     in_label: str,
     out_w: int,
@@ -3826,8 +4279,11 @@ def build_frame_stage_filter(
     out_label: str,
     fit_mode: str = "Fit All (Full Frame + Ambient Blur)",
     crop_x_frac: float | None = None,
+    reframe: dict | None = None,
 ) -> str:
-    if fit_mode in ("Fill & Crop (9:16 Zoom)", SMART_FIT):
+    if fit_mode in (SMART_CROP, MANUAL_CROP) and reframe:
+        return build_reframe_filter(in_label, out_label, out_w, out_h, reframe)
+    if fit_mode in ("Fill & Crop (9:16 Zoom)", SMART_FIT, SMART_CROP, MANUAL_CROP):
         fx = 0.5 if crop_x_frac is None else max(0.0, min(1.0, float(crop_x_frac)))
         return (
             f"[{in_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
@@ -4304,6 +4760,7 @@ def render_video(
 ) -> str | None:
     if not source or not Path(source).exists():
         raise RuntimeError("Source video file is missing.")
+    ensure_space(300)
 
     clip_duration = max(0.5, round(float(end) - float(start), 1))
     out_w, out_h = resolve_target_dimensions(aspect, resolution, src_w, src_h)
@@ -4447,6 +4904,7 @@ def render_stitched_clip(
     if not moments:
         raise RuntimeError("No peak moments selected to stitch.")
     _guard_moments(moments, source)
+    ensure_space(300)
     for m in moments:
         msrc = m.get("source") or source
         if not msrc or not Path(msrc).exists():
@@ -4527,13 +4985,15 @@ def render_stitched_clip(
                 return seg_p
 
             vf_first, binfo = _seg_vf()
+            if binfo.get("reframe_note"):
+                clean_notes.append(f"Segment {idx + 1}: {binfo['reframe_note']}")
             seg_out = _encode_seg(vf_first)
             if binfo.get("box"):
                 bw, bh = binfo["box"][0], binfo["box"][1]
                 clean_notes.append(f"Segment {idx + 1}: black bars trimmed (picture is {bw}×{bh}).")
             # quality check on the finished segment: black still showing? then fix it properly
             if (auto_clean_enabled() and not cover_f and aspect != "Keep original"
-                    and binfo.get("fit") in (SMART_FIT, FILL_FIT)):
+                    and binfo.get("fit") in (SMART_FIT, FILL_FIT, SMART_CROP, MANUAL_CROP)):
                 try:
                     bad = output_has_black_bars(str(seg_out))
                 except Exception:
@@ -5763,7 +6223,7 @@ def init_state():
         "subtitle_language": "English (Default)",
         "onscreen_caption_size": 32,
         "subtitle_accent_colour": "Creator Yellow",
-        "vertical_fit_mode": SMART_FIT,
+        "vertical_fit_mode": SMART_CROP,
         "logo_watermark_mode": "Standard Corner (Subtle)",
         "logo_position": LOGO_POSITIONS[0],
         "logo_size_pct": 12.0,
@@ -5805,12 +6265,16 @@ def init_state():
         defaults.setdefault(k, v)
     for k, v in CR_DEFAULTS.items():
         defaults.setdefault(k, list(v) if isinstance(v, list) else v)
+    for k, v in REFRAME_DEFAULTS.items():
+        defaults.setdefault(k, v)
+    for k, v in STUDIO_STATE_KEYS.items():
+        defaults.setdefault(k, json.loads(json.dumps(v)))
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
     if st.session_state.get("vertical_fit_mode") not in FIT_MODES:
-        st.session_state["vertical_fit_mode"] = SMART_FIT
+        st.session_state["vertical_fit_mode"] = SMART_CROP
     if st.session_state.get("logo_watermark_mode") not in LOGO_WATERMARK_MODES:
         st.session_state["logo_watermark_mode"] = "Standard Corner (Subtle)"
     if st.session_state.get("moment_order") not in MOMENT_ORDERS:
@@ -8235,21 +8699,7 @@ def render_download_center(idx: int, key_prefix: str) -> None:
 # ----------------------------- QUICK MODE: UPLOAD -> CLIP -> EXPORT ---------------
 def clean_temp_files(min_age_s: int = 600) -> tuple[int, float]:
     """Delete leftover render scraps. Videos, clips, subtitles and saved work are never touched."""
-    ws = workspace_dir(st.session_state.get("workspace_key", "default"))
-    patterns = ("hook_*.txt", "caption*_*.txt", "captions_*.ass", "frame_*.jpg", "contact_*.jpg", "audio_*.mp3", "vo_raw_*.mp3")
-    count, freed, now = 0, 0, time.time()
-    for folder in {WORK_DIR, ws}:
-        for pattern in patterns:
-            for f in Path(folder).glob(pattern):
-                try:
-                    info = f.stat()
-                    if now - info.st_mtime >= min_age_s:
-                        f.unlink()
-                        count, freed = count + 1, freed + info.st_size
-                except OSError:
-                    pass
-    gc.collect()
-    return count, round(freed / (1024 * 1024), 1)
+    return purge_scratch(float(min_age_s))
 
 
 def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[str]]:
@@ -8305,11 +8755,11 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
                 aspect="9:16 Vertical", resolution="720p HD", crf=22, logo=ss.get("logo_path"),
                 hook_banner_text=hook, hook_banner_duration=hook_banner_seconds(ss.get("hook_banner_scope")),
                 src_w=int(info.get("width") or 1280), src_h=int(info.get("height") or 720),
-                encode_preset="ultrafast", fit_mode=SMART_FIT, mute_original=mute, logo_watermark_mode=wm_mode,
+                encode_preset="ultrafast", fit_mode=SMART_CROP, mute_original=mute, logo_watermark_mode=wm_mode,
             )
             start = float(moments[0]["start"])
             meta = {**cand, "mode": "Quick Mode", "moments": moments, "start": start,
-                    "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": SMART_FIT,
+                    "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": SMART_CROP,
                     "logo_watermark_mode": wm_mode, "muted": mute, "hook": hook, "hook_enabled": bool(hook),
                     "subtitles_burned_en": False,
                     "logo_burned": bool(ss.get("logo_path") and Path(ss["logo_path"]).exists())}
@@ -8390,12 +8840,1230 @@ def render_quick_mode() -> None:
                               "video/mp4", f"quick_dl_{i}")
 
 
+
+
+# =====================================================================================
+# STUDIO TOOLS: storage guard, 9:16 reframe lab, timeline, AI quality check, finishing, platform export
+# =====================================================================================
+PLATFORM_PRESETS = {
+    "TikTok": {"w": 1080, "h": 1920, "fps": 30, "crf": 20, "maxrate": "10M", "abr": "128k", "ar": 44100, "lufs": -14, "max_s": 600,
+               "note": "1080×1920 · 30 fps · H.264 · AAC 128k · ≤10 min"},
+    "Instagram Reels": {"w": 1080, "h": 1920, "fps": 30, "crf": 21, "maxrate": "8M", "abr": "128k", "ar": 44100, "lufs": -14, "max_s": 90,
+                        "note": "1080×1920 · 30 fps · H.264 · AAC 128k · ≤90 s"},
+    "YouTube Shorts": {"w": 1080, "h": 1920, "fps": 30, "crf": 19, "maxrate": "12M", "abr": "192k", "ar": 48000, "lufs": -14, "max_s": 180,
+                       "note": "1080×1920 · 30 fps · H.264 · AAC 192k · ≤3 min"},
+}
+TL_TRANSITIONS = {"None (hard cut)": "", "Crossfade": "fade", "Dip to black": "fadeblack", "Wipe left": "wipeleft",
+                  "Slide left": "slideleft", "Zoom in": "zoomin"}
+STUDIO_STATE_KEYS = {"timeline_state": {}, "export_results": []}
+STATE_FIELDS += list(STUDIO_STATE_KEYS.keys())
+
+# ----------------------------- storage guard -----------------------------
+SCRATCH_PATTERNS = ("hook_*.txt", "caption*_*.txt", "captions_*.ass", "frame_*.jpg", "contact_*.jpg", "audio_*.mp3", "vo_raw_*.mp3",
+                    "seg_*.mp4", "joined_*.mp4", "lookprev_*.jpg", "proprev_*.jpg", "rfprev_*.jpg", "tlthumb_*.jpg",
+                    "tlprev_*.jpg", "afprev_*.mp3", "*.part", "*.tmp", "tlwork_*.mp4", "exp_*.part.mp4")
+
+
+def _dir_size_mb(path: Path, budget_s: float = 2.5) -> float:
+    total, t0 = 0, time.time()
+    stack = [str(path)]
+    while stack and time.time() - t0 < budget_s:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return round(total / 1048576, 1)
+
+
+def _scratch_files(min_age_s: float = 0.0) -> list[Path]:
+    ws = workspace_dir(st.session_state.get("workspace_key", "default"))
+    prot, now, out = protected_paths(), time.time(), []
+    for folder in {WORK_DIR, ws}:
+        for pat in SCRATCH_PATTERNS:
+            for f in Path(folder).glob(pat):
+                try:
+                    if str(f) in prot or now - f.stat().st_mtime < min_age_s:
+                        continue
+                    out.append(f)
+                except OSError:
+                    pass
+    return out
+
+
+def protected_paths() -> set:
+    """Every file path the project still points at (clips, sources, logos, music...). Never deleted by clean-up."""
+    ss, found = st.session_state, set()
+
+    def walk(v, depth=0):
+        if depth > 6:
+            return
+        if isinstance(v, str):
+            if v.startswith("/") or ":\\" in v[:4]:
+                found.add(v)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x, depth + 1)
+
+    for k in ("clips", "source_videos", "logo_path", "music_path", "voiceover_audio_path", "full_srt_path", "broken_parts",
+              "timeline_state", "export_results"):
+        walk(ss.get(k))
+    return found
+
+
+def purge_scratch(min_age_s: float = 0.0) -> tuple[int, float]:
+    n, freed = 0, 0
+    for f in _scratch_files(min_age_s):
+        try:
+            sz = f.stat().st_size
+            f.unlink()
+            n, freed = n + 1, freed + sz
+        except OSError:
+            pass
+    gc.collect()
+    return n, round(freed / 1048576, 1)
+
+
+def purge_orphans(older_than_h: float = 48.0) -> tuple[int, float]:
+    """Old rendered files that no clip, saved project or checkpoint refers to any more."""
+    ws = workspace_dir(st.session_state.get("workspace_key", "default"))
+    prot, now = protected_paths(), time.time()
+    texts = ""
+    try:
+        for jf in [ws / "workspace_state.json", *sorted((ws / "checkpoints").glob("*.json"))[-12:]]:
+            if jf.exists():
+                texts += jf.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        pass
+    n, freed = 0, 0
+    for f in ws.glob("*.mp4"):
+        try:
+            if str(f) in prot or f.name in texts or now - f.stat().st_mtime < older_than_h * 3600:
+                continue
+            sz = f.stat().st_size
+            f.unlink()
+            n, freed = n + 1, freed + sz
+        except OSError:
+            pass
+    return n, round(freed / 1048576, 1)
+
+
+def maybe_auto_cleanup() -> None:
+    """Quietly sweep render scraps at most every 3 minutes (and always keeps anything the project uses)."""
+    ss = st.session_state
+    if time.time() - float(ss.get("_auto_clean_ts", 0.0) or 0.0) < 180:
+        return
+    ss["_auto_clean_ts"] = time.time()
+    try:
+        n, mb = purge_scratch(min_age_s=300)
+        if n:
+            ss["_auto_clean_note"] = f"Auto-cleaned {n} leftover file(s), freed {mb} MB."
+    except Exception:
+        pass
+
+
+def ensure_space(min_mb: float = 300.0) -> None:
+    """Called before heavy renders: tries a scratch sweep first, then fails with a clear message instead of a half-written file."""
+    free = free_disk_mb()
+    if 0 <= free < min_mb:
+        purge_scratch(0)
+        free = free_disk_mb()
+        if 0 <= free < min_mb:
+            raise RuntimeError(f"Only {free:.0f} MB of disk is free (need about {min_mb:.0f} MB). Use Clear Temp Files or delete old clips.")
+
+
+def streamlit_upload_limit_mb() -> int | None:
+    try:
+        v = st.get_option("server.maxUploadSize")
+        return int(v) if v else None
+    except Exception:
+        return None
+
+
+def write_streamlit_upload_config(max_mb: int) -> str:
+    cfg = Path.cwd() / ".streamlit" / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+    line = f"maxUploadSize = {int(max_mb)}"
+    if re.search(r"^\s*maxUploadSize\s*=", text, flags=re.M):
+        text = re.sub(r"^\s*maxUploadSize\s*=.*$", line, text, flags=re.M)
+    elif re.search(r"^\[server\]\s*$", text, flags=re.M):
+        text = re.sub(r"^\[server\]\s*$", "[server]\n" + line, text, count=1, flags=re.M)
+    else:
+        text = (text.rstrip() + "\n\n" if text.strip() else "") + "[server]\n" + line + "\n"
+    cfg.write_text(text, encoding="utf-8")
+    return str(cfg)
+
+
+def _storage_body() -> None:
+    ws = workspace_dir(st.session_state.get("workspace_key", "default"))
+    try:
+        usage = shutil.disk_usage(WORK_DIR)
+        used_frac = usage.used / max(1, usage.total)
+        st.progress(min(1.0, used_frac), text=f"Disk {usage.used / 1073741824:.1f} / {usage.total / 1073741824:.1f} GB used · "
+                                              f"{usage.free / 1073741824:.1f} GB free")
+        if usage.free < 400 * 1048576:
+            st.error("Almost out of disk. Clear temp files or delete old clips.")
+    except Exception:
+        st.caption("Disk usage unavailable here.")
+    scratch = _scratch_files(0)
+    scratch_mb = round(sum(f.stat().st_size for f in scratch if f.exists()) / 1048576, 1)
+    c1, c2 = st.columns(2)
+    c1.metric("This project", f"{_dir_size_mb(ws, 1.5):.0f} MB")
+    c2.metric("Temp scraps", f"{scratch_mb:.0f} MB")
+    if st.session_state.get("_auto_clean_note"):
+        st.caption(st.session_state["_auto_clean_note"])
+
+
+try:
+    _storage_fragment = st.fragment(run_every=20)(_storage_body)
+except Exception:
+    _storage_fragment = _storage_body
+
+
+def render_storage_panel() -> None:
+    ss = st.session_state
+    st.markdown("**💽 Storage**")
+    _storage_fragment()
+    if st.button("🧹 Clear Temp Files", width="stretch", key="sp_clear_temp",
+                 help="Deletes render scraps, preview images and cached scans. Clips, uploads and saved work stay."):
+        n, mb = purge_scratch(0)
+        ss["_reframe_cache"] = {}
+        ss.pop("_qc_cache", None)
+        st.success(f"Removed {n} file(s), freed {mb} MB.")
+    with st.expander("Upload limits & deep clean"):
+        srv = streamlit_upload_limit_mb()
+        st.caption(f"App limit per file: **{MAX_UPLOAD_MB} MB** (env `CLIPSTREAM_MAX_UPLOAD_MB`). "
+                   f"Streamlit server limit: **{srv if srv else 'unknown'} MB**.")
+        if srv and srv < MAX_UPLOAD_MB:
+            st.warning(f"Streamlit only accepts files up to {srv} MB right now, so a 600 MB upload is rejected before the app sees it.")
+        want = st.number_input("Raise server upload limit to (MB)", 200, 20480, int(min(MAX_UPLOAD_MB, 2048)), 100, key="sp_srv_limit")
+        if st.button("Write .streamlit/config.toml", key="sp_write_cfg", width="stretch"):
+            try:
+                st.success(f"Saved `maxUploadSize = {int(want)}` to {write_streamlit_upload_config(int(want))}. Restart the app to apply.")
+            except Exception as exc:
+                st.error(f"Could not write the file: {exc}. Add it to your host's Streamlit config instead.")
+        st.caption("Files are written to disk in 16 MB chunks and only their path is kept in memory.")
+        if st.button("Remove old unused renders (2+ days)", key="sp_orphans", width="stretch"):
+            n, mb = purge_orphans(48)
+            st.success(f"Removed {n} unused render(s), freed {mb} MB.")
+
+
+# ----------------------------- small ffmpeg helpers -----------------------------
+def _ts(v) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return 0.0
+
+
+def _ws() -> Path:
+    return workspace_dir(st.session_state.get("workspace_key", "default"))
+
+
+def _new_out(stem: str, tag: str, ext: str = ".mp4") -> Path:
+    return _ws() / f"{safe_name(Path(stem).stem).split('_' + tag)[0]}_{tag}_{next(tempfile._get_candidate_names())}{ext}"
+
+
+def _pcm_mono(path: str, max_s: float = 1500.0, sr: int = 8000):
+    """Mono 8 kHz audio as a numpy float array (streamed from FFmpeg, capped length)."""
+    import numpy as np
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-t", f"{max_s:.0f}", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr),
+                        "-f", "s16le", "-"], capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        return np.zeros(0, dtype=np.float32), sr
+    return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0, sr
+
+
+def _frame_db(x, sr: int, win_s: float = 0.05):
+    import numpy as np
+    n = max(1, int(sr * win_s))
+    k = len(x) // n
+    if k == 0:
+        return np.zeros(0)
+    fr = x[: k * n].reshape(k, n)
+    rms = np.sqrt((fr ** 2).mean(axis=1) + 1e-12)
+    return 20 * np.log10(rms + 1e-9)
+
+
+def _runs(mask, min_len: int):
+    import numpy as np
+    out, i, n = [], 0, len(mask)
+    while i < n:
+        if mask[i]:
+            j = i
+            while j < n and mask[j]:
+                j += 1
+            if j - i >= min_len:
+                out.append((i, j))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+# ----------------------------- AI quality check -----------------------------
+def qc_analyze(clip: dict) -> dict:
+    """Scan one clip. Every number comes from FFmpeg / audio samples, nothing is guessed. Returns issues + stats."""
+    import numpy as np
+    path = clip.get("path")
+    info = probe_video(path)
+    dur = float(info.get("duration") or 0.0)
+    issues: list[dict] = []
+    nid = [0]
+
+    def add(kind, s, e, msg, fix, sev="warn"):
+        nid[0] += 1
+        issues.append({"id": f"{kind}{nid[0]}", "kind": kind, "start": round(max(0.0, s), 2), "end": round(min(dur, e), 2),
+                       "msg": msg, "fix": fix, "sev": sev})
+
+    # ---- video pass: black, frozen, scene cuts (low-res, 10 fps) ----
+    vf = ("fps=10,scale=320:-2,blackdetect=d=0.25:pix_th=0.12,freezedetect=n=0.003:d=1.0,"
+          "select=gt(scene\\,0.45),showinfo")
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path), "-an", "-vf", vf, "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=600)
+    err = r.stderr or ""
+    for m in re.finditer(r"black_start:([\d.]+)\s+black_end:([\d.]+)", err):
+        s, e = float(m.group(1)), float(m.group(2))
+        if e - s >= 0.25:
+            add("black", s, e, f"Black screen {s:.1f}s–{e:.1f}s", "cut")
+    fs = [float(x) for x in re.findall(r"freeze_start:\s*([\d.]+)", err)]
+    fe = [float(x) for x in re.findall(r"freeze_end:\s*([\d.]+)", err)]
+    for i, s in enumerate(fs):
+        e = fe[i] if i < len(fe) else dur
+        if e - s >= 1.0:
+            add("frozen", s, e, f"Frozen picture {s:.1f}s–{e:.1f}s ({e - s:.1f}s)", "cut")
+    cuts = sorted({round(float(x), 2) for x in re.findall(r"pts_time:([\d.]+)", err)})
+
+    # ---- audio: dead air, level, clipping, noise, hard start/stop ----
+    speech_mask = None
+    db = np.zeros(0)
+    if info.get("has_audio", True):
+        x, sr = _pcm_mono(path)
+        db = _frame_db(x, sr)
+        if len(db):
+            fr_s = 0.05
+            active = db > -42
+            speech_mask = active
+            for a, b in _runs(~active, int(0.9 / fr_s)):
+                s, e = a * fr_s, b * fr_s
+                if s <= 0.05 and e < 1.0:
+                    continue
+                add("deadair", s + 0.15, e - 0.15, f"Dead air {s:.1f}s–{e:.1f}s ({e - s:.1f}s of near-silence)", "cut", "info")
+            act = db[active]
+            floor = float(np.percentile(db, 10))
+            if len(act) and float(np.mean(act)) < -30:
+                add("audio_low", 0, dur, f"Audio is quiet (average speech ≈ {float(np.mean(act)):.0f} dBFS)", "audio")
+            if len(act) and float(np.mean(act)) > -9:
+                add("audio_loud", 0, dur, f"Audio is very loud (≈ {float(np.mean(act)):.0f} dBFS)", "audio")
+            if float((np.abs(x) > 0.985).sum()) > max(20, 0.0005 * len(x)):
+                add("audio_clip", 0, dur, "Audio clipping (distortion) detected", "audio", "high")
+            if floor > -52 and len(act):
+                add("audio_noise", 0, dur, f"Constant background noise (floor ≈ {floor:.0f} dBFS)", "audio")
+            if len(db) > 6 and float(db[:3].mean()) > -30:
+                add("hard_start", 0, 0.15, "Clip starts abruptly in the middle of a sound", "fade", "info")
+            if len(db) > 6 and float(db[-3:].mean()) > -30:
+                add("hard_end", max(0, dur - 0.15), dur, "Clip ends abruptly in the middle of a sound", "fade", "info")
+    elif dur > 0:
+        add("no_audio", 0, dur, "This clip has no audio track", "none", "info")
+
+    # ---- awkward cuts: flash shots + audio jumps across a cut ----
+    bounds = [0.0] + cuts + [dur]
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        if 0 < b - a < 0.5 and a > 0.2 and b < dur - 0.2:
+            add("flash_cut", a, b, f"Flash shot of only {b - a:.2f}s at {a:.1f}s", "cut", "info")
+    for c in cuts:
+        i = int(c / 0.05)
+        if len(db) > i + 3 and i >= 3:
+            before, after = float(db[i - 3:i].mean()), float(db[i:i + 3].mean())
+            if before > -40 and after > -40 and abs(after - before) > 16:
+                add("audio_jump", c - 0.1, c + 0.1, f"Cut at {c:.1f}s lands mid-sound with a {abs(after - before):.0f} dB level jump", "fade", "info")
+
+    # ---- repeated sections: 16×16 perceptual hashes at 2 fps ----
+    try:
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-an", "-vf", "fps=2,scale=16:16,format=gray", "-f", "rawvideo", "-"]
+        rr = subprocess.run(cmd, capture_output=True, timeout=300)
+        arr = np.frombuffer(rr.stdout, dtype=np.uint8)
+        nfr = len(arr) // 256
+        if nfr >= 16:
+            fr = arr[: nfr * 256].reshape(nfr, 256).astype(np.float32)
+            bits = fr > np.median(fr, axis=1, keepdims=True)
+            W = 6
+            seen_rep = []
+            for j in range(W + 2, nfr - W + 1):
+                wj = bits[j:j + W]
+                if float(fr[j:j + W].std(axis=0).mean()) < 4:      # static picture: that is "frozen", not "repeated"
+                    continue
+                best = max(range(0, j - W + 1), key=lambda i: float((bits[i:i + W] == wj).mean()))
+                sim = float((bits[best:best + W] == wj).mean())
+                if sim > 0.95:
+                    seen_rep.append((j / 2.0, (j + W) / 2.0, best / 2.0))
+            merged = []
+            for s, e, src in seen_rep:
+                if merged and s <= merged[-1][1] + 0.6:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([s, e, src])
+            for s, e, src in merged:
+                if e - s >= 2.5:
+                    add("repeat", s, e, f"Repeated section {s:.1f}s–{e:.1f}s (looks the same as {src:.1f}s)", "cut")
+    except Exception:
+        pass
+
+    # ---- caption sync: cross-correlate caption on-time with speech activity ----
+    srt = clip.get("srt_path")
+    if srt and Path(srt).exists() and speech_mask is not None and len(speech_mask) > 40:
+        try:
+            cues = parse_srt_file(srt)
+            n = len(speech_mask)
+            cap = np.zeros(n, dtype=np.float32)
+            for s, e, _t in cues:
+                cap[max(0, int(s / 0.05)):min(n, int(e / 0.05) + 1)] = 1.0
+            sp = speech_mask.astype(np.float32)
+            if cap.sum() > 20 and sp.sum() > 20:
+                def score(lag):
+                    k = int(round(lag / 0.05))
+                    a = np.roll(cap, k)
+                    if k > 0:
+                        a[:k] = 0
+                    elif k < 0:
+                        a[k:] = 0
+                    return float((a * sp).sum() / max(1.0, float(((a + sp) > 0).sum())))      # overlap ÷ union (IoU)
+                lags = [x / 10.0 for x in range(-30, 31)]
+                sc = {lg: score(lg) for lg in lags}
+                best = max(sc, key=sc.get)
+                if abs(best) >= 0.4 and sc[best] - sc[0.0] > 0.10:
+                    word = "early" if best > 0 else "late"
+                    add("caption_sync", 0, dur, f"Captions look about {abs(best):.1f}s {word} against the speech "
+                                                f"(match {sc[0.0] * 100:.0f}% → {sc[best] * 100:.0f}% after shifting)", "captions")
+                    issues[-1]["lag"] = best
+        except Exception:
+            pass
+
+    return {"issues": issues, "duration": dur, "cuts": cuts, "has_audio": bool(info.get("has_audio", True)), "path": path,
+            "stamp": Path(path).stat().st_mtime}
+
+
+def _merge_ranges(rs: list[tuple[float, float]], gap: float = 0.1) -> list[tuple[float, float]]:
+    rs = sorted((s, e) for s, e in rs if e > s)
+    out: list[list[float]] = []
+    for s, e in rs:
+        if out and s <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(a, b) for a, b in out]
+
+
+def _remap_cues(cues: list[tuple], removed: list[tuple[float, float]]) -> list[tuple]:
+    out = []
+    for s, e, t in cues:
+        def shift(v):
+            return v - sum(min(v, b) - a for a, b in removed if v > a)
+        ns, ne = shift(s), shift(e)
+        if ne - ns >= 0.15:
+            out.append((round(ns, 2), round(ne, 2), t))
+    return out
+
+
+def qc_cut_ranges(clip: dict, ranges: list[tuple[float, float]], label: str) -> tuple[dict, str]:
+    src = clip.get("path")
+    info = probe_video(src)
+    dur = float(info.get("duration") or 0.0)
+    rem = [(max(0.0, s), min(dur, e)) for s, e in _merge_ranges(ranges)]
+    keep, cur = [], 0.0
+    for s, e in rem:
+        if s - cur >= 0.25:
+            keep.append((cur, s))
+        cur = max(cur, e)
+    if dur - cur >= 0.25:
+        keep.append((cur, dur))
+    if not keep:
+        return clip, "Nothing would be left after the cut, so it was skipped."
+    if len(keep) > 60:
+        return clip, "Too many separate cuts (over 60). Trim the clip first."
+    has_a = bool(info.get("has_audio", True))
+    parts, labs = [], []
+    for i, (s, e) in enumerate(keep):
+        parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{i}]")
+        if has_a:
+            parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02,afade=t=out:st={max(0.0, e - s - 0.02):.3f}:d=0.02[a{i}]")
+            labs.append(f"[v{i}][a{i}]")
+        else:
+            labs.append(f"[v{i}]")
+    parts.append(f"{''.join(labs)}concat=n={len(keep)}:v=1:a={1 if has_a else 0}[v]" + ("[a]" if has_a else ""))
+    ensure_space(300)
+    out = _new_out(src, "qc")
+    cmd = ["ffmpeg", "-y", "-i", src, "-filter_complex", ";".join(parts), "-map", "[v]"] + (["-map", "[a]"] if has_a else [])
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
+    cmd += (["-c:a", "aac", "-b:a", "160k"] if has_a else ["-an"]) + ["-movflags", "+faststart", str(out)]
+    res = run_cmd(cmd, timeout=1200)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        return clip, (res.stderr[-600:] or "The cut failed.")
+    kept = sum(e - s for s, e in keep)
+    upd = _pro_finish_record(clip, out, kept, label)
+    if clip.get("srt_path") and Path(clip["srt_path"]).exists():
+        try:
+            new_cues = _remap_cues(parse_srt_file(clip["srt_path"]), rem)
+            if new_cues:
+                upd["srt_path"] = str(write_srt_file(new_cues, kept, out.with_suffix(".srt")))
+        except Exception:
+            pass
+    return upd, f"Removed {dur - kept:.1f}s · new length {kept:.1f}s."
+
+
+def qc_fix_audio(clip: dict, kinds: set, target_lufs: float = -14.0) -> tuple[dict, str]:
+    src = clip.get("path")
+    chain = ["highpass=f=70"]
+    if "audio_noise" in kinds:
+        chain += ["afftdn=nr=14:nf=-28:tn=1", "agate=threshold=0.012:ratio=2:attack=10:release=250"]
+    if "audio_clip" in kinds:
+        chain += ["volume=-4dB"]
+    chain += [f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11", "alimiter=limit=0.95"]
+    ensure_space(300)
+    out = _new_out(src, "afx")
+    res = run_cmd(["ffmpeg", "-y", "-i", src, "-map", "0:v", "-map", "0:a", "-c:v", "copy", "-af", ",".join(chain),
+                   "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], timeout=900)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        return clip, (res.stderr[-500:] or "Audio fix failed.")
+    return _pro_finish_record(clip, out, float(probe_video(str(out)).get("duration") or 1.0), "audio repaired"), \
+        "Audio cleaned (rumble filter" + (", noise reduction" if "audio_noise" in kinds else "") + f", loudness {target_lufs:g} LUFS, limiter)."
+
+
+def qc_fix_fades(clip: dict) -> tuple[dict, str]:
+    src = clip.get("path")
+    dur = float(probe_video(src).get("duration") or 1.0)
+    out = _new_out(src, "fd")
+    res = run_cmd(["ffmpeg", "-y", "-i", src, "-c:v", "copy", "-af", f"afade=t=in:d=0.08,afade=t=out:st={max(0.0, dur - 0.12):.2f}:d=0.12",
+                   "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], timeout=600)
+    if res.returncode != 0 or not out.exists():
+        out.unlink(missing_ok=True)
+        return clip, (res.stderr[-400:] or "Fade failed.")
+    return _pro_finish_record(clip, out, dur, "edge fades"), "Added a short audio fade at the start and end."
+
+
+def qc_fix_captions(clip: dict, lag: float) -> tuple[dict, str]:
+    """Shift the subtitle timing by `lag` (positive = captions are early, so move them later)."""
+    srt = clip.get("srt_path")
+    cues = [(max(0.0, s + lag), max(0.1, e + lag), t) for s, e, t in parse_srt_file(srt)]
+    meta = clip.get("meta") or {}
+    if meta.get("subtitles_burned_en") or meta.get("subtitles_burned"):
+        hook = str(meta.get("hook") or "")
+        new, msg = compose_clip_from_base(clip, hook, float(meta.get("hook_seconds") or 8.0), cues,
+                                          bool(meta.get("logo_burned")), False)
+        return new, ("Captions re-timed and re-burned. " + msg) if new is not clip else msg
+    dur = float(probe_video(clip["path"]).get("duration") or 1.0)
+    upd = dict(clip)
+    upd["srt_path"] = str(write_srt_file(cues, dur, _new_out(srt, "sync", ".srt")))
+    return upd, f"Subtitle file shifted by {lag:+.1f}s."
+
+
+def qc_fix_all(clip: dict, rep: dict) -> tuple[dict, list[str]]:
+    msgs, cur = [], clip
+    cut = [(i["start"], i["end"]) for i in rep["issues"] if i["fix"] == "cut"]
+    audio = {i["kind"] for i in rep["issues"] if i["fix"] == "audio"}
+    lag = next((i.get("lag") for i in rep["issues"] if i["kind"] == "caption_sync"), None)
+    if lag is not None:                                   # timing fix first: cue times still match the file
+        cur, m = qc_fix_captions(cur, lag)
+        msgs.append("Captions: " + m)
+    if cut:
+        cur, m = qc_cut_ranges(cur, cut, "AI clean-up")
+        msgs.append("Cuts: " + m)
+    if audio:
+        cur, m = qc_fix_audio(cur, audio)
+        msgs.append("Audio: " + m)
+    elif any(i["fix"] == "fade" for i in rep["issues"]):
+        cur, m = qc_fix_fades(cur)
+        msgs.append("Edges: " + m)
+    return cur, msgs
+
+
+# ----------------------------- timeline -----------------------------
+def _tl_key(clip: dict) -> str:
+    return Path(clip.get("pro_orig_path") or clip.get("path") or "x").name
+
+
+def _tl_init(clip: dict) -> dict:
+    book = st.session_state.setdefault("timeline_state", {})
+    k = _tl_key(clip)
+    info = probe_video(clip["path"])
+    sig = f"{clip['path']}"
+    ent = book.get(k)
+    if not ent or ent.get("sig") != sig:
+        book[k] = ent = {"sig": sig, "segs": [{"id": uuid.uuid4().hex[:6], "path": clip["path"], "start": 0.0,
+                                               "end": round(float(info.get("duration") or 1.0), 2), "speed": 1.0, "trans": "None (hard cut)",
+                                               "tdur": 0.5, "label": "Main"}], "undo": [], "redo": [], "hist": [], "rhist": []}
+    return ent
+
+
+def _tl_push(ent: dict) -> None:
+    ent["undo"].append(json.loads(json.dumps(ent["segs"])))
+    ent["undo"] = ent["undo"][-40:]
+    ent["redo"] = []
+
+
+def _seg_out_len(s: dict) -> float:
+    return max(0.05, (float(s["end"]) - float(s["start"])) / max(0.25, float(s["speed"])))
+
+
+def _atempo(speed: float) -> str:
+    try:
+        return _atempo_chain(speed)
+    except Exception:
+        return f"atempo={speed:.3f}"
+
+
+def tl_render(clip: dict, segs: list[dict]) -> tuple[dict, str]:
+    if not segs:
+        return clip, "Add at least one segment."
+    base = probe_video(clip["path"])
+    W, H = int(base.get("width") or 1080) // 2 * 2, int(base.get("height") or 1920) // 2 * 2
+    inputs, g, durs = [], [], []
+    for i, s in enumerate(segs):
+        p = s.get("path") or clip["path"]
+        if not Path(p).exists():
+            return clip, f"Segment {i + 1}: source file is missing."
+        info = probe_video(p)
+        st_, en_ = max(0.0, float(s["start"])), min(float(info.get("duration") or 0.0), float(s["end"]))
+        if en_ - st_ < 0.2:
+            return clip, f"Segment {i + 1} is too short (needs at least 0.2s)."
+        sp = max(0.25, min(4.0, float(s["speed"])))
+        d_out = (en_ - st_) / sp
+        durs.append(d_out)
+        inputs += ["-ss", f"{st_:.3f}", "-t", f"{en_ - st_:.3f}", "-i", p]
+        g.append(f"[{i}:v]setpts=(PTS-STARTPTS)/{sp:.4f},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p[v{i}]")
+        if info.get("has_audio", True):
+            at = f",{_atempo(sp)}" if abs(sp - 1.0) > 0.01 else ""
+            g.append(f"[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS{at},"
+                     f"apad,atrim=0:{d_out:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        else:
+            g.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{d_out:.3f},asetpts=PTS-STARTPTS[a{i}]")
+    cv, ca, cur = "v0", "a0", durs[0]
+    for i in range(1, len(segs)):
+        name = segs[i].get("trans", "None (hard cut)")
+        tr = TL_TRANSITIONS.get(name, "")
+        td = min(float(segs[i].get("tdur", 0.5)), cur - 0.1, durs[i] - 0.1)
+        if not tr or td < 0.1:
+            g.append(f"[{cv}][v{i}]concat=n=2:v=1:a=0[cv{i}]")
+            g.append(f"[{ca}][a{i}]concat=n=2:v=0:a=1[ca{i}]")
+            cur += durs[i]
+        else:
+            g.append(f"[{cv}][v{i}]xfade=transition={tr}:duration={td:.2f}:offset={cur - td:.3f}[cv{i}]")
+            g.append(f"[{ca}][a{i}]acrossfade=d={td:.2f}[ca{i}]")
+            cur += durs[i] - td
+        cv, ca = f"cv{i}", f"ca{i}"
+    ensure_space(400)
+    out = _new_out(clip["path"], "tl")
+    cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(g), "-map", f"[{cv}]", "-map", f"[{ca}]",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
+    res = run_cmd(cmd, timeout=1800)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        return clip, (res.stderr[-700:] or "Timeline render failed.")
+    return _pro_finish_record(clip, out, cur, "timeline edit"), f"Timeline rendered · {cur:.1f}s."
+
+
+def _filmstrip(path: str, dur: float, n: int = 10) -> Path | None:
+    out = _ws() / f"tlthumb_{abs(hash((path, round(dur, 1), n))) % 10**9}.jpg"
+    if out.exists():
+        return out
+    res = run_cmd(["ffmpeg", "-y", "-i", path, "-vf", f"fps={n}/{max(0.5, dur):.3f},scale=90:-2,tile={n}x1", "-frames:v", "1", "-q:v", "5", str(out)], timeout=120)
+    return out if res.returncode == 0 and out.exists() else None
+
+
+def _frame_at(path: str, at: float, width: int = 360) -> Path | None:
+    out = _ws() / f"tlprev_{next(tempfile._get_candidate_names())}.jpg"
+    res = run_cmd(["ffmpeg", "-y", "-ss", f"{max(0.0, at):.2f}", "-i", path, "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "4", str(out)], timeout=60)
+    return out if res.returncode == 0 and out.exists() and out.stat().st_size else None
+
+
+def _commit_clip(i: int, new: dict, label: str) -> None:
+    ss = st.session_state
+    ss["clips"][i] = new
+    try:
+        ss.get("_qc_cache", {}).pop(i, None)
+    except Exception:
+        pass
+    save_workspace_state(checkpoint_label=label)
+
+
+def _tab_timeline(i: int, clip: dict) -> None:
+    ss = st.session_state
+    ent = _tl_init(clip)
+    segs = ent["segs"]
+    info = probe_video(clip["path"])
+    total = sum(_seg_out_len(s) for s in segs)
+    st.caption("Cut, reorder, retime and join parts of this clip. Nothing is re-encoded until you press **Render timeline**.")
+    strip = _filmstrip(clip["path"], float(info.get("duration") or 1.0))
+    if strip:
+        st.image(str(strip), caption="Original clip (frame strip)", width="stretch")
+    palette = ["#6d6bff", "#8b5cf6", "#06b6d4", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#14b8a6"]
+    blocks = "".join(
+        f"<div style='flex:{_seg_out_len(s):.3f};background:{palette[n % len(palette)]};color:#fff;padding:8px 6px;border-radius:8px;"
+        f"font:600 12px sans-serif;overflow:hidden;white-space:nowrap;min-width:34px;text-align:center'>"
+        f"{n + 1} · {_seg_out_len(s):.1f}s{' · ' + str(s['speed']) + '×' if abs(float(s['speed']) - 1) > 0.01 else ''}</div>"
+        for n, s in enumerate(segs))
+    st.markdown(f"<div style='display:flex;gap:4px;margin:6px 0 10px'>{blocks}</div>", unsafe_allow_html=True)
+    st.caption(f"{len(segs)} segment(s) · output length **{total:.1f}s**")
+    # toolbar
+    c1, c2, c3, c4 = st.columns(4)
+    if c1.button("↶ Undo", key=f"tl_undo_{i}", disabled=not ent["undo"], width="stretch"):
+        ent["redo"].append(json.loads(json.dumps(ent["segs"])))
+        ent["segs"] = ent["undo"].pop()
+        st.rerun()
+    if c2.button("↷ Redo", key=f"tl_redo_{i}", disabled=not ent["redo"], width="stretch"):
+        ent["undo"].append(json.loads(json.dumps(ent["segs"])))
+        ent["segs"] = ent["redo"].pop()
+        st.rerun()
+    if c3.button("↺ Reset", key=f"tl_reset_{i}", width="stretch"):
+        _tl_push(ent)
+        ent["segs"] = [{"id": uuid.uuid4().hex[:6], "path": clip["path"], "start": 0.0, "end": round(float(info.get("duration") or 1.0), 2),
+                        "speed": 1.0, "trans": "None (hard cut)", "tdur": 0.5, "label": "Main"}]
+        st.rerun()
+    # split at playhead
+    ph = st.slider("Playhead (output time, s)", 0.0, float(max(0.2, total)), float(min(total, ss.get(f"tl_ph_{i}", 0.0))), 0.1, key=f"tl_ph_{i}")
+    acc, hit = 0.0, None
+    for n, s in enumerate(segs):
+        ln = _seg_out_len(s)
+        if ph < acc + ln or n == len(segs) - 1:
+            hit = (n, (min(ph, acc + ln) - acc) * float(s["speed"]) + float(s["start"]))
+            break
+        acc += ln
+    pc1, pc2 = st.columns([1, 2])
+    if hit:
+        fp = _frame_at(segs[hit[0]]["path"], hit[1])
+        if fp:
+            pc2.image(str(fp), caption=f"Segment {hit[0] + 1} at {hit[1]:.1f}s")
+        s0 = segs[hit[0]]
+        can_split = float(s0["start"]) + 0.3 < hit[1] < float(s0["end"]) - 0.3
+        if pc1.button("✂️ Split at playhead", key=f"tl_split_{i}", disabled=not can_split, width="stretch",
+                      help="Needs the playhead at least 0.3s inside a segment."):
+            _tl_push(ent)
+            a, b = dict(s0), dict(s0)
+            a["end"], b["start"], b["id"] = round(hit[1], 2), round(hit[1], 2), uuid.uuid4().hex[:6]
+            b["trans"] = "None (hard cut)"
+            segs[hit[0]:hit[0] + 1] = [a, b]
+            st.rerun()
+    st.markdown("**Segments**")
+    for n, s in enumerate(list(segs)):
+        sid = s["id"]
+        with st.expander(f"Segment {n + 1} · {s.get('label', 'Clip')} · {float(s['start']):.1f}s → {float(s['end']):.1f}s · {_seg_out_len(s):.1f}s out",
+                         expanded=len(segs) <= 3):
+            try:
+                src_dur = float(probe_video(s["path"]).get("duration") or 0.0)
+            except Exception:
+                src_dur = float(s["end"])
+            a1, a2, a3 = st.columns(3)
+            ns = a1.number_input("Start (s)", 0.0, max(0.0, src_dur - 0.3), float(s["start"]), 0.1, key=f"tl_s_{sid}")
+            ne = a2.number_input("End (s)", 0.3, max(0.4, src_dur), float(min(s["end"], src_dur)), 0.1, key=f"tl_e_{sid}")
+            nsp = a3.select_slider("Speed", [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0], value=min([0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0], key=lambda v: abs(v - float(s["speed"]))), key=f"tl_sp_{sid}")
+            if n > 0:
+                b1, b2 = st.columns(2)
+                names = list(TL_TRANSITIONS)
+                ntr = b1.selectbox("Transition from previous", names, index=names.index(s.get("trans", names[0])) if s.get("trans") in names else 0, key=f"tl_tr_{sid}")
+                ntd = b2.slider("Transition length (s)", 0.1, 1.5, float(s.get("tdur", 0.5)), 0.1, key=f"tl_td_{sid}", disabled=(ntr == names[0]))
+            else:
+                ntr, ntd = s.get("trans", "None (hard cut)"), s.get("tdur", 0.5)
+            if (round(ns, 2), round(ne, 2), nsp, ntr, round(ntd, 2)) != (round(float(s["start"]), 2), round(float(s["end"]), 2), float(s["speed"]), s.get("trans"), round(float(s.get("tdur", .5)), 2)):
+                if ne - ns >= 0.3:
+                    _tl_push(ent)
+                    s.update(start=round(ns, 2), end=round(ne, 2), speed=float(nsp), trans=ntr, tdur=float(ntd))
+                    st.rerun()
+                else:
+                    st.warning("End must be at least 0.3s after start.")
+            k1, k2, k3, k4, k5 = st.columns(5)
+            if k1.button("⬆ Up", key=f"tl_up_{sid}", disabled=n == 0, width="stretch"):
+                _tl_push(ent); segs[n - 1], segs[n] = segs[n], segs[n - 1]; st.rerun()
+            if k2.button("⬇ Down", key=f"tl_dn_{sid}", disabled=n == len(segs) - 1, width="stretch"):
+                _tl_push(ent); segs[n + 1], segs[n] = segs[n], segs[n + 1]; st.rerun()
+            if k3.button("⧉ Copy", key=f"tl_dup_{sid}", width="stretch"):
+                _tl_push(ent); d = dict(s); d["id"] = uuid.uuid4().hex[:6]; segs.insert(n + 1, d); st.rerun()
+            if k4.button("🗑 Delete", key=f"tl_del_{sid}", disabled=len(segs) <= 1, width="stretch"):
+                _tl_push(ent); segs.pop(n); st.rerun()
+            with k5.popover("🔁 Replace") if hasattr(st, "popover") else st.expander("🔁 Replace"):
+                others = [(j, c) for j, c in enumerate(ss.get("clips") or []) if j != i and c.get("path") and Path(c["path"]).exists()]
+                if others:
+                    pick = st.selectbox("Use another clip", [j for j, _ in others], format_func=lambda j, _o=dict(others): f"Clip {j + 1}: {_o[j].get('name', '')}", key=f"tl_rp_{sid}")
+                    if st.button("Use this footage", key=f"tl_rpgo_{sid}"):
+                        nd = float(probe_video(ss["clips"][pick]["path"]).get("duration") or 1.0)
+                        _tl_push(ent)
+                        s.update(path=ss["clips"][pick]["path"], start=0.0, end=round(min(nd, max(0.5, _seg_out_len(s) * float(s["speed"]))), 2),
+                                 label=f"Clip {pick + 1}")
+                        st.rerun()
+                up = st.file_uploader("…or upload new footage", type=["mp4", "mov", "m4v", "webm", "mkv"], key=f"tl_up_file_{sid}")
+                if up is not None and st.button("Use uploaded video", key=f"tl_upgo_{sid}"):
+                    if getattr(up, "size", 0) > MAX_UPLOAD_MB * 1048576:
+                        st.error(f"Over the {MAX_UPLOAD_MB} MB limit.")
+                    else:
+                        p = save_upload(up)
+                        nd = float(probe_video(str(p)).get("duration") or 1.0)
+                        _tl_push(ent)
+                        s.update(path=str(p), start=0.0, end=round(min(nd, max(0.5, _seg_out_len(s) * float(s["speed"]))), 2), label=up.name[:24])
+                        st.rerun()
+    r1, r2 = st.columns([2, 1])
+    if r1.button("🎬 Render timeline", type="primary", key=f"tl_render_{i}", width="stretch"):
+        with st.spinner("Rendering the timeline..."):
+            try:
+                new, msg = tl_render(clip, segs)
+            except Exception as exc:
+                new, msg = clip, f"Render failed: {exc}"
+        if new is not clip:
+            ent["hist"].append({"path": clip["path"], "segs": json.loads(json.dumps(segs)), "rec": {k: clip.get(k) for k in ("path", "end", "srt_path")}})
+            ent["hist"], ent["rhist"] = ent["hist"][-6:], []
+            ent["sig"] = new["path"]
+            ent["segs"] = [{"id": uuid.uuid4().hex[:6], "path": new["path"], "start": 0.0, "end": round(float(probe_video(new["path"]).get("duration") or 1.0), 2),
+                            "speed": 1.0, "trans": "None (hard cut)", "tdur": 0.5, "label": "Main"}]
+            ent["undo"], ent["redo"] = [], []
+            ss["timeline_state"][_tl_key(new)] = ent
+            _commit_clip(i, new, "timeline_edit")
+            ss["_studio_msg"] = msg
+            st.rerun()
+        else:
+            st.error(msg)
+    if ent["hist"] and r2.button("↩ Undo last render", key=f"tl_undo_render_{i}", width="stretch"):
+        prev = ent["hist"].pop()
+        if Path(prev["path"]).exists():
+            ent["rhist"].append({"path": clip["path"], "rec": {k: clip.get(k) for k in ("path", "end", "srt_path")}})
+            new = dict(clip)
+            new.update({k: v for k, v in prev["rec"].items() if v is not None})
+            new["path"] = prev["path"]
+            ent["sig"] = prev["path"]
+            ent["segs"] = prev["segs"]
+            _commit_clip(i, new, "timeline_undo")
+            st.rerun()
+        else:
+            st.error("The earlier version was removed from disk.")
+    if ent["rhist"] and st.button("↪ Redo render", key=f"tl_redo_render_{i}"):
+        nxt = ent["rhist"].pop()
+        if Path(nxt["path"]).exists():
+            ent["hist"].append({"path": clip["path"], "segs": ent["segs"], "rec": {k: clip.get(k) for k in ("path", "end", "srt_path")}})
+            new = dict(clip)
+            new.update({k: v for k, v in nxt["rec"].items() if v is not None})
+            new["path"] = nxt["path"]
+            ent["sig"] = nxt["path"]
+            _commit_clip(i, new, "timeline_redo")
+            st.rerun()
+
+
+# ----------------------------- QC tab -----------------------------
+QC_LABELS = {"black": "⬛ Black screens", "frozen": "🧊 Frozen frames", "deadair": "🔇 Dead air", "flash_cut": "⚡ Flash cuts",
+             "repeat": "🔁 Repeated sections", "audio_low": "🔈 Audio level", "audio_loud": "🔊 Audio level", "audio_clip": "📢 Clipping",
+             "audio_noise": "🌫 Background noise", "caption_sync": "💬 Caption sync", "hard_start": "✂️ Awkward start", "hard_end": "✂️ Awkward end",
+             "audio_jump": "✂️ Awkward cut", "no_audio": "🔕 No audio"}
+
+
+def _tab_qc(i: int, clip: dict) -> None:
+    ss = st.session_state
+    cache = ss.setdefault("_qc_cache", {})
+    st.caption("Scans the real picture and sound of this clip (black, frozen, silent, repeated, clipped, noisy, mis-timed captions) and fixes what it finds in one click.")
+    if st.button("🔍 Scan this clip", type="primary", key=f"qc_scan_{i}"):
+        with st.spinner("Scanning picture and sound..."):
+            try:
+                cache[i] = qc_analyze(clip)
+            except Exception as exc:
+                st.error(f"Scan failed: {exc}")
+    rep = cache.get(i)
+    if rep and rep.get("path") != clip.get("path"):
+        rep = None
+    if not rep:
+        return
+    issues = rep["issues"]
+    if not issues:
+        st.success("No problems found. This clip is clean.")
+        return
+    st.markdown(f"**{len(issues)} finding(s)** in a {rep['duration']:.1f}s clip")
+    for it in issues:
+        icon = {"high": "🔴", "warn": "🟠", "info": "🔵"}.get(it["sev"], "🟠")
+        st.write(f"{icon} {QC_LABELS.get(it['kind'], it['kind'])} — {it['msg']}")
+    fixable = [it for it in issues if it["fix"] != "none"]
+    if fixable and st.button("✨ Fix everything automatically", type="primary", key=f"qc_all_{i}", width="stretch"):
+        with st.spinner("Fixing..."):
+            try:
+                new, msgs = qc_fix_all(clip, rep)
+            except Exception as exc:
+                new, msgs = clip, [f"Fix failed: {exc}"]
+        if new is not clip:
+            _commit_clip(i, new, "qc_fix_all")
+            ss["_studio_msg"] = " ".join(msgs)
+            st.rerun()
+        else:
+            st.error(" ".join(msgs))
+    kinds = {it["fix"] for it in fixable}
+    cols = st.columns(4)
+    if "cut" in kinds and cols[0].button("✂️ Cut bad sections", key=f"qc_cut_{i}", width="stretch"):
+        new, m = qc_cut_ranges(clip, [(it["start"], it["end"]) for it in issues if it["fix"] == "cut"], "AI clean-up cuts")
+        if new is not clip:
+            _commit_clip(i, new, "qc_cut"); ss["_studio_msg"] = m; st.rerun()
+        st.error(m)
+    if "audio" in kinds and cols[1].button("🎚 Repair audio", key=f"qc_aud_{i}", width="stretch"):
+        new, m = qc_fix_audio(clip, {it["kind"] for it in issues if it["fix"] == "audio"})
+        if new is not clip:
+            _commit_clip(i, new, "qc_audio"); ss["_studio_msg"] = m; st.rerun()
+        st.error(m)
+    lag = next((it.get("lag") for it in issues if it["kind"] == "caption_sync"), None)
+    if lag is not None and cols[2].button("💬 Re-time captions", key=f"qc_cap_{i}", width="stretch"):
+        new, m = qc_fix_captions(clip, lag)
+        if new is not clip:
+            _commit_clip(i, new, "qc_captions"); ss["_studio_msg"] = m; st.rerun()
+        st.error(m)
+    if "fade" in kinds and cols[3].button("🎧 Smooth edges", key=f"qc_fade_{i}", width="stretch"):
+        new, m = qc_fix_fades(clip)
+        if new is not clip:
+            _commit_clip(i, new, "qc_fade"); ss["_studio_msg"] = m; st.rerun()
+        st.error(m)
+    if clip.get("pro_orig_path") and st.button("↩ Revert to the original clip", key=f"qc_rev_{i}"):
+        new, m = pro_revert_clip(clip)
+        _commit_clip(i, new, "qc_revert"); ss["_studio_msg"] = m; st.rerun()
+
+
+# ----------------------------- finishing tab -----------------------------
+VOICE_NR = {"Off": None, "Light": "afftdn=nr=8:nf=-30", "Medium": "afftdn=nr=14:nf=-28:tn=1", "Strong": "afftdn=nr=22:nf=-25:tn=1,agate=threshold=0.015:ratio=2.5:attack=10:release=200"}
+
+
+def finish_audio_chain(nr: str, voice_eq: bool, compress: bool, lufs: float) -> str:
+    c = ["highpass=f=70"]
+    if VOICE_NR.get(nr):
+        c.append(VOICE_NR[nr])
+    if voice_eq:
+        c += ["equalizer=f=200:t=q:w=1:g=-2", "equalizer=f=3200:t=q:w=1.2:g=2.5", "equalizer=f=9000:t=q:w=1:g=-1.5"]
+    if compress:
+        c.append("acompressor=threshold=0.1:ratio=3:attack=8:release=140:makeup=2")
+    c += [f"loudnorm=I={lufs:g}:TP=-1.5:LRA=11", "alimiter=limit=0.95"]
+    return ",".join(c)
+
+
+def _tab_finish(i: int, clip: dict) -> None:
+    ss = st.session_state
+    info = probe_video(clip["path"])
+    dur = float(info.get("duration") or 1.0)
+    st.markdown("**🎙 Voice & mix finishing**")
+    if not info.get("has_audio", True):
+        st.info("This clip has no audio to finish.")
+    else:
+        a, b = st.columns(2)
+        nr = a.select_slider("Noise reduction", list(VOICE_NR), value="Medium", key=f"fn_nr_{i}")
+        lufs = b.select_slider("Loudness target (LUFS)", [-16.0, -14.0, -12.0], value=-14.0, key=f"fn_lufs_{i}")
+        c, d = st.columns(2)
+        eq = c.checkbox("Voice clarity EQ (less mud, more presence)", True, key=f"fn_eq_{i}")
+        comp = d.checkbox("Even out loud and quiet words (compressor)", True, key=f"fn_cp_{i}")
+        chain = finish_audio_chain(nr, eq, comp, lufs)
+        at = st.slider("Preview from (s)", 0.0, max(0.5, dur - 1.0), 0.0, 0.5, key=f"fn_at_{i}")
+        if st.button("▶ Hear before / after (6 s)", key=f"fn_prev_{i}"):
+            o1, o2 = _ws() / f"afprev_{uuid.uuid4().hex[:8]}_a.mp3", _ws() / f"afprev_{uuid.uuid4().hex[:8]}_b.mp3"
+            r1 = run_cmd(["ffmpeg", "-y", "-ss", f"{at:.2f}", "-t", "6", "-i", clip["path"], "-vn", "-b:a", "96k", str(o1)], timeout=60)
+            r2 = run_cmd(["ffmpeg", "-y", "-ss", f"{at:.2f}", "-t", "6", "-i", clip["path"], "-vn", "-af", chain, "-b:a", "96k", str(o2)], timeout=60)
+            if r1.returncode == 0 and r2.returncode == 0:
+                st.caption("Original"); st.audio(str(o1))
+                st.caption("Finished"); st.audio(str(o2))
+            else:
+                st.error((r2.stderr or r1.stderr)[-400:])
+        if st.button("Apply audio finishing", key=f"fn_apply_{i}", type="primary"):
+            out = _new_out(clip["path"], "fin")
+            ensure_space(300)
+            res = run_cmd(["ffmpeg", "-y", "-i", clip["path"], "-map", "0:v", "-map", "0:a", "-c:v", "copy", "-af", chain, "-c:a", "aac", "-b:a", "192k",
+                           "-movflags", "+faststart", str(out)], timeout=900)
+            if res.returncode == 0 and out.exists() and out.stat().st_size:
+                _commit_clip(i, _pro_finish_record(clip, out, dur, "audio finishing"), "finish_audio")
+                ss["_studio_msg"] = f"Audio finished ({nr.lower()} noise reduction, {lufs:g} LUFS)."
+                st.rerun()
+            out.unlink(missing_ok=True)
+            st.error(res.stderr[-500:])
+        st.caption("Music ducking, voice-over mixing and music volume are in **My Clips → Edit & Export → Stage 7**; run finishing after that.")
+    st.divider()
+    st.markdown("**🎨 Colour grade with live preview**")
+    names = [k for k in PRO_LOOKS]
+    look = st.selectbox("Look", names, index=names.index("Cinematic") if "Cinematic" in names else 0, key=f"fg_look_{i}")
+    e1, e2, e3 = st.columns(3)
+    sat = e1.slider("Saturation", 0.5, 1.8, 1.0, 0.05, key=f"fg_sat_{i}")
+    con = e2.slider("Contrast", 0.7, 1.5, 1.0, 0.02, key=f"fg_con_{i}")
+    tmp = e3.slider("Warmth", -1.0, 1.0, 0.0, 0.1, key=f"fg_tmp_{i}")
+    pt = st.slider("Preview frame (s)", 0.0, max(0.5, dur - 0.3), min(1.0, dur / 2), 0.1, key=f"fg_at_{i}")
+    opts = {"look": look, "saturation": sat, "contrast": con, "temperature": tmp}
+    p1, p2 = st.columns(2)
+    before, after = pro_preview_frame(clip, {}, pt), pro_preview_frame(clip, opts, pt)
+    if before:
+        p1.image(str(before), caption="Before")
+    if after:
+        p2.image(str(after), caption="After")
+    if st.button("Apply colour grade", key=f"fg_apply_{i}"):
+        new, msg = pro_edit_clip(clip, opts)
+        if new is not clip:
+            _commit_clip(i, new, "finish_grade"); ss["_studio_msg"] = msg; st.rerun()
+        st.error(msg)
+    st.caption("Hook banners, branding, logo and animated captions: **My Clips → Edit & Export** (Caption editor) and **Brand & Look**.")
+
+
+# ----------------------------- reframe lab -----------------------------
+def _kf_value(kf, t: float) -> float:
+    if not kf:
+        return 0.5
+    if t <= kf[0][0]:
+        return kf[0][1]
+    for (t0, v0), (t1, v1) in zip(kf[:-1], kf[1:]):
+        if t < t1:
+            u = (t - t0) / max(0.05, t1 - t0)
+            return v0 + (v1 - v0) * u * u * (3 - 2 * u)
+    return kf[-1][1]
+
+
+def _bind(widget_key: str, canon: str, default):
+    st.session_state[widget_key] = st.session_state.get(canon, default)
+
+
+def _tab_reframe() -> None:
+    ss = st.session_state
+    st.caption(reframe_engine_status())
+    slots = [s for s in (ss.get("source_videos") or []) if s.get("path") and Path(s["path"]).exists()]
+    if not slots:
+        st.info("Load a source video first (Auto-Clip or Manual Clip page) to preview how it will be framed.")
+        return
+    modes = {"Smart Crop (AI)": SMART_CROP, "Fit (letterbox, no crop)": "Letterbox Fit", "Blurred Background": AMBIENT_FIT,
+             "Manual Crop": MANUAL_CROP, "Full-frame fill (centre)": FILL_FIT, "Classic Smart Fill (single focus)": SMART_FIT}
+    cur = ss.get("vertical_fit_mode", SMART_CROP)
+    cur_label = next((k for k, v in modes.items() if v == cur), "Smart Crop (AI)")
+    ss["rf_mode_w"] = cur_label
+    pick = st.radio("Framing mode (used for every clip you render)", list(modes), horizontal=True, key="rf_mode_w")
+    if modes[pick] != cur:
+        ss["vertical_fit_mode"] = modes[pick]
+        st.rerun()
+    mode = modes[pick]
+    if mode == SMART_CROP:
+        a, b, c = st.columns(3)
+        _bind("rf_smooth_w", "reframe_smoothness", "Balanced"); _bind("rf_subj_w", "reframe_subject", REFRAME_SUBJECTS[0])
+        _bind("rf_margin_w", "reframe_safe_margin", 8)
+        ss["reframe_smoothness"] = a.selectbox("Camera smoothness", list(REFRAME_SMOOTHNESS), key="rf_smooth_w")
+        ss["reframe_subject"] = b.selectbox("Follow", REFRAME_SUBJECTS, key="rf_subj_w")
+        ss["reframe_safe_margin"] = c.slider("Safe margin around faces / action (%)", 0, 25, key="rf_margin_w")
+        _bind("rf_fb_w", "reframe_auto_fallback", True); _bind("rf_zoom_w", "reframe_zoom", 1.0)
+        ss["reframe_auto_fallback"] = st.checkbox("Auto-switch to Blurred Background if cropping would cut off faces or key action", key="rf_fb_w")
+        ss["reframe_zoom"] = st.slider("Tighten framing (extra zoom)", 1.0, 2.0, step=0.05, key="rf_zoom_w")
+    elif mode == MANUAL_CROP:
+        a, b, c = st.columns(3)
+        _bind("rf_mx_w", "manual_crop_x", 50); _bind("rf_my_w", "manual_crop_y", 40); _bind("rf_mz_w", "manual_crop_zoom", 1.0)
+        ss["manual_crop_x"] = a.slider("Position left ↔ right (%)", 0, 100, key="rf_mx_w")
+        ss["manual_crop_y"] = b.slider("Position top ↔ bottom (%)", 0, 100, key="rf_my_w")
+        ss["manual_crop_zoom"] = c.slider("Zoom", 1.0, 4.0, step=0.05, key="rf_mz_w")
+        _bind("rf_pan_w", "manual_pan_on", False); _bind("rf_mx2_w", "manual_crop_x2", 50)
+        ss["manual_pan_on"] = st.checkbox("Slow pan over the clip (ends at the position below)", key="rf_pan_w")
+        if ss["manual_pan_on"]:
+            ss["manual_crop_x2"] = st.slider("Pan ends at (%)", 0, 100, key="rf_mx2_w")
+    # live preview
+    sidx = 0
+    if len(slots) > 1:
+        sidx = st.selectbox("Preview source", list(range(len(slots))), format_func=lambda j: slots[j].get("name", f"Video {j + 1}"), key="rf_src")
+    src = slots[sidx]["path"]
+    sdur = float((slots[sidx].get("info") or {}).get("duration") or probe_video(src).get("duration") or 10.0)
+    at = st.slider("Preview time (s)", 0.0, max(0.5, sdur - 0.5), min(sdur / 3, max(0.0, sdur - 0.5)), 0.5, key="rf_at")
+    win = st.slider("Scene window the camera path is computed over (s)", 3, 30, 8, key="rf_win")
+    s0, e0 = max(0.0, at - win / 2), min(sdur, at + win / 2)
+    sinfo = slots[sidx].get("info") or probe_video(src)
+    cw, ch = int(sinfo.get("width") or 1920), int(sinfo.get("height") or 1080)
+    out_w, out_h = 1080, 1920
+    if st.button("🔄 Refresh 9:16 preview", key="rf_go", type="primary") or ss.get("_rf_auto"):
+        ss["_rf_auto"] = True
+        with st.spinner("Analysing the scene and framing it..."):
+            try:
+                stage, rinfo = build_clean_frame_stage("0:v", "o", out_w, out_h, "9:16 Vertical", mode, src, s0, e0, cw, ch)
+                plan = rinfo.get("plan") or {}
+                jpg = _ws() / f"rfprev_{next(tempfile._get_candidate_names())}.jpg"
+                res = run_cmd(["ffmpeg", "-y", "-ss", f"{s0:.2f}", "-i", src, "-filter_complex", stage + ";[o]scale=360:-2[pv]", "-map", "[pv]",
+                               "-ss", f"{at - s0:.2f}", "-frames:v", "1", "-q:v", "3", str(jpg)], timeout=180)
+                left = _frame_at(src, at, 640)
+                c1, c2 = st.columns([3, 1.4])
+                if left:
+                    c1.image(str(left), caption="Source frame")
+                if res.returncode == 0 and jpg.exists():
+                    c2.image(str(jpg), caption=f"9:16 result at {at:.1f}s")
+                else:
+                    st.error(res.stderr[-400:])
+                if plan.get("note"):
+                    (st.warning if rinfo.get("fit") == AMBIENT_FIT and mode == SMART_CROP else st.info)(plan["note"])
+                if plan.get("kf") and len(plan["kf"]) > 1:
+                    import pandas as pd
+                    ts_ = [round(x * 0.5, 1) for x in range(int((e0 - s0) * 2) + 1)]
+                    st.caption("Camera position over the scene (0 = far left, 1 = far right). Smooth by design: no jitter, no sudden jumps.")
+                    st.line_chart(pd.DataFrame({"camera x": [_kf_value(plan["kf"], t) for t in ts_]}, index=ts_))
+                if plan.get("coverage") is not None and (plan.get("faces") or plan.get("people")):
+                    st.caption(f"Faces/people stayed fully inside the safe window in {plan['coverage'] * 100:.0f}% of the scanned moments.")
+            except Exception as exc:
+                st.error(f"Preview failed: {exc}")
+    st.caption("This setting is saved with your project and applies to every clip you render next (Auto-Clip, Manual Clip, Quick Mode).")
+
+
+# ----------------------------- export tab -----------------------------
+def export_clip_preset(clip: dict, preset_name: str, out_path: Path, loud: bool, trim_to_limit: bool, safe_mode: bool = False) -> tuple[bool, str]:
+    p = PLATFORM_PRESETS[preset_name]
+    src = clip["path"]
+    info = probe_video(src)
+    W, H = p["w"], p["h"]
+    vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={p['fps']},format=yuv420p")
+    cmd = ["ffmpeg", "-y", "-i", src, "-vf", vf, "-c:v", "libx264", "-profile:v", "high",
+           "-preset", "ultrafast" if safe_mode else "veryfast", "-crf", str(p["crf"]),
+           "-maxrate", p["maxrate"], "-bufsize", f"{int(p['maxrate'][:-1]) * 2}M", "-g", str(p["fps"] * 2), "-bf", "2"]
+    if info.get("has_audio", True):
+        cmd += ["-c:a", "aac", "-b:a", p["abr"], "-ar", str(p["ar"]), "-ac", "2"]
+        if loud and not safe_mode:
+            cmd += ["-af", f"loudnorm=I={p['lufs']}:TP=-1.5:LRA=11"]
+    else:
+        cmd += ["-an"]
+    if trim_to_limit and float(info.get("duration") or 0) > p["max_s"]:
+        cmd += ["-t", str(p["max_s"])]
+    cmd += ["-movflags", "+faststart", str(out_path)]
+    res = run_cmd(cmd, timeout=1800)
+    ok = res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
+    if not ok:
+        out_path.unlink(missing_ok=True)
+    return ok, ("" if ok else (res.stderr or "")[-400:])
+
+
+def build_zip_file(items: list[tuple[str, str]], zip_path: Path, manifest: str = "") -> Path:
+    """Streams files into a ZIP on disk (videos are already compressed, so they are stored, not re-compressed)."""
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for arc, p in items:
+            if p and Path(p).exists():
+                zf.write(p, arc)
+        if manifest:
+            zf.writestr("README.txt", manifest)
+    return zip_path
+
+
+def _tab_export() -> None:
+    ss = st.session_state
+    clips = [(i, c) for i, c in enumerate(ss.get("clips") or []) if c.get("path") and Path(c["path"]).exists()]
+    if not clips:
+        st.info("Render or import clips first.")
+        return
+    c1, c2 = st.columns(2)
+    _names = {i: str(c.get("name", "")) for i, c in clips}
+    sel = c1.multiselect("Clips", [i for i, _ in clips], default=[i for i, _ in clips], format_func=lambda i: f"Clip {i + 1}: {_names.get(i, '')}", key="ex_clips")
+    plats = c2.multiselect("Platforms", list(PLATFORM_PRESETS), default=["TikTok", "Instagram Reels", "YouTube Shorts"], key="ex_plats")
+    for p in plats:
+        st.caption(f"**{p}** — {PLATFORM_PRESETS[p]['note']}")
+    o1, o2 = st.columns(2)
+    loud = o1.checkbox("Normalise loudness to −14 LUFS", True, key="ex_loud")
+    trim = o2.checkbox("Trim anything longer than the platform limit", False, key="ex_trim")
+    for i in sel:
+        try:
+            d = float(probe_video(ss["clips"][i]["path"]).get("duration") or 0)
+        except Exception:
+            continue
+        for p in plats:
+            if d > PLATFORM_PRESETS[p]["max_s"] and not trim:
+                st.warning(f"Clip {i + 1} is {d:.0f}s, longer than {p}'s {PLATFORM_PRESETS[p]['max_s']}s limit. Tick the trim option or shorten it.")
+    if st.button(f"📦 Render {len(sel) * len(plats)} file(s)", type="primary", key="ex_go", disabled=not (sel and plats), width="stretch"):
+        results, fails = [], []
+        bar = st.progress(0.0, text="Starting...")
+        total, n = len(sel) * len(plats), 0
+        proj = safe_name(str(ss.get("project_name") or "clips"))
+        for i in sel:
+            for p in plats:
+                n += 1
+                bar.progress((n - 1) / total, text=f"{n}/{total} · Clip {i + 1} → {p}")
+                out = _ws() / f"export_{proj}_clip{i + 1}_{safe_name(p)}.mp4"
+                try:
+                    ensure_space(300)
+                    ok, err = export_clip_preset(ss["clips"][i], p, out, loud, trim)
+                    if not ok:        # error recovery: one retry with the lightest settings
+                        ok, err = export_clip_preset(ss["clips"][i], p, out, False, trim, safe_mode=True)
+                except Exception as exc:
+                    ok, err = False, str(exc)
+                (results if ok else fails).append({"clip": i, "platform": p, "path": str(out), "err": err} if ok else {"clip": i, "platform": p, "err": err})
+        bar.progress(1.0, text="Done")
+        ss["export_results"] = results
+        ss["export_fails"] = fails
+        if results:
+            items = [(Path(r["path"]).name, r["path"]) for r in results]
+            for r in results:
+                sp = ss["clips"][r["clip"]].get("srt_path")
+                if sp and Path(sp).exists():
+                    items.append((f"clip{r['clip'] + 1}.srt", sp))
+            man = "ClipStream Studio export\n" + "\n".join(f"- {Path(r['path']).name}: Clip {r['clip'] + 1} for {r['platform']}" for r in results)
+            ss["export_zip"] = str(build_zip_file(items, _ws() / f"export_{proj}.zip", man))
+        save_workspace_state(checkpoint_label="export_done")
+        purge_scratch(300)
+    for r in ss.get("export_results") or []:
+        if Path(r["path"]).exists():
+            cc1, cc2 = st.columns([3, 1])
+            cc1.write(f"✅ Clip {r['clip'] + 1} · {r['platform']} · {Path(r['path']).stat().st_size / 1048576:.1f} MB")
+            with cc2:
+                _safe_download_button("Download", r["path"], Path(r["path"]).name, "video/mp4", f"ex_dl_{r['clip']}_{r['platform']}")
+    for f in ss.get("export_fails") or []:
+        st.error(f"Clip {f['clip'] + 1} → {f['platform']} failed: {str(f.get('err'))[:200]}")
+    z = ss.get("export_zip")
+    if z and Path(z).exists() and ss.get("export_results"):
+        _safe_download_button("⬇ Download everything as ZIP", z, Path(z).name, "application/zip", "ex_zip_dl", type="primary")
+
+
+# ----------------------------- page -----------------------------
+def render_studio_tools() -> None:
+    ss = st.session_state
+    st.subheader("🧰 Studio Tools")
+    if ss.get("_studio_msg"):
+        st.success(ss.pop("_studio_msg"))
+    if not ffmpeg_ready():
+        st.error("FFmpeg is not available on this server.")
+        return
+    clips = ss.get("clips") or []
+    if clips:
+        if int(ss.get("studio_clip_idx", 0) or 0) >= len(clips):
+            ss["studio_clip_idx"] = 0
+        st.selectbox("Clip to work on (Timeline, Quality check, Finish)", list(range(len(clips))),
+                     format_func=lambda j: f"Clip {j + 1}: {clips[j].get('name', 'Clip')}", key="studio_clip_idx")
+    tabs = st.tabs(["📐 9:16 Reframe", "🎞 Timeline", "🔍 Quality check", "✨ Finish", "📦 Export"])
+    with tabs[0]:
+        try:
+            _tab_reframe()
+        except Exception as exc:
+            st.error(f"Reframe tools hit a problem: {exc}")
+    clip_tabs = (tabs[1], tabs[2], tabs[3])
+    if not clips:
+        for t in clip_tabs:
+            with t:
+                st.info("Render or import a clip first.")
+    else:
+        i = min(max(0, int(ss.get("studio_clip_idx", 0) or 0)), len(clips) - 1)
+        clip = clips[i]
+        if not (clip.get("path") and Path(clip["path"]).exists()):
+            for t in clip_tabs:
+                t.warning("This clip's file is missing.")
+        else:
+            for t, fn in zip(clip_tabs, (_tab_timeline, _tab_qc, _tab_finish)):
+                with t:
+                    try:
+                        fn(i, clip)
+                    except Exception as exc:
+                        st.error(f"This tool hit a problem: {exc}. Your clip and project are untouched.")
+                        if st.button("Restore last autosave", key=f"studio_restore_{fn.__name__}"):
+                            if load_state_from_file(workspace_dir(ss.get("workspace_key", "default")) / "workspace_state.json"):
+                                st.rerun()
+    with tabs[4]:
+        try:
+            _tab_export()
+        except Exception as exc:
+            st.error(f"Export hit a problem: {exc}")
+
+
 NAV_PAGES = [
     "Quick Mode",
     "Campaign & Auto-Clipper",
     "Manual Clipper (Start → End)",
     "Brand Kit & Settings",
     "Videos Extracted",
+    "Studio Tools",
     "Saved Work",
 ]
 NAV_ICONS = {
@@ -8404,6 +10072,7 @@ NAV_ICONS = {
     "Manual Clipper (Start → End)": "✂️",
     "Brand Kit & Settings": "🎨",
     "Videos Extracted": "🎞️",
+    "Studio Tools": "🧰",
     "Saved Work": "📁",
 }
 NAV_SHORT = {
@@ -8412,6 +10081,7 @@ NAV_SHORT = {
     "Manual Clipper (Start → End)": "Manual Clip",
     "Brand Kit & Settings": "Brand & Look",
     "Videos Extracted": "My Clips",
+    "Studio Tools": "Studio Tools",
     "Saved Work": "Saved",
 }
 
@@ -8819,6 +10489,7 @@ def sync_auto_clip_count(source_key: str):
 
 
 init_state()
+maybe_auto_cleanup()
 persist_browser_workspace(st.session_state.get("workspace_key", ""))
 
 # ----------------------------- AUTO-CLEAN BLACK BARS (Shorts inside 16:9, letterboxed video...) ----------
@@ -8942,11 +10613,24 @@ def clean_fit_mode(fit_mode: str, cw: int, ch: int, out_w: int, out_h: int) -> s
         ratio = max(ca, tgt) / min(ca, tgt)
     except Exception:
         return fit_mode
+    if fit_mode in (SMART_CROP, MANUAL_CROP):
+        return fit_mode                       # these always fill the frame; the reframe engine decides on any fallback
     if ratio <= 1.15:                       # picture already (almost) the target shape: fill it, tiny crop
         return SMART_FIT if fit_mode == SMART_FIT else FILL_FIT
     if fit_mode in ("Letterbox Fit", "Fit All (Pure Full Frame)"):   # these would add black bars or stretch
         return AMBIENT_FIT
     return fit_mode
+
+
+def _reframe_stage(in_label: str, out_label: str, out_w: int, out_h: int, aspect: str, fit_mode: str,
+                   source: str, start: float, end: float, cw: int, ch: int, box=None) -> tuple[str, dict]:
+    """Smart / manual crop stage. Falls back to the blurred-background fit when cropping would hide the subject."""
+    plan = plan_reframe(source, start, end, cw, ch, out_w, out_h, box=box, mode=fit_mode)
+    if plan.get("mode") == "blur":
+        return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=AMBIENT_FIT),
+                {"fit": AMBIENT_FIT, "reframe_note": plan.get("note", ""), "plan": plan})
+    return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=fit_mode, reframe=plan),
+            {"fit": fit_mode, "reframe_note": plan.get("note", ""), "plan": plan})
 
 
 def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: int, aspect: str, fit_mode: str,
@@ -8955,7 +10639,12 @@ def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: in
     """Frame stage that first trims black bars (if any) and then reshapes. Returns (filter, info)."""
     if fit_override:
         fit_mode = fit_override
+    smart = fit_mode in (SMART_CROP, MANUAL_CROP) and aspect != "Keep original"
     if not auto_clean_enabled() or aspect == "Keep original":
+        if smart:
+            stage, rinfo = _reframe_stage(in_label, out_label, out_w, out_h, aspect, fit_mode, source, start, end,
+                                          int(src_w or 0), int(src_h or 0))
+            return stage, {"box": None, "src": (src_w, src_h), **rinfo}
         focus = motion_focus_x(source, start, end) if fit_mode == SMART_FIT else None
         return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=fit_mode, crop_x_frac=focus),
                 {"box": None, "fit": fit_mode, "src": (src_w, src_h)})
@@ -8963,11 +10652,14 @@ def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: in
         box = detect_content_box(source)
     cw, ch = (box[0], box[1]) if box else (int(src_w or 0) or 1, int(src_h or 0) or 1)
     fit_use = clean_fit_mode(fit_mode, cw, ch, out_w, out_h)
-    focus = motion_focus_x(source, start, end, box=box) if fit_use == SMART_FIT else None
     pre, lab = "", in_label
     if box:
         pre = f"[{in_label}]crop={box[0]}:{box[1]}:{box[2]}:{box[3]},setsar=1[{out_label}_trim];"
         lab = f"{out_label}_trim"
+    if fit_use in (SMART_CROP, MANUAL_CROP):
+        stage, rinfo = _reframe_stage(lab, out_label, out_w, out_h, aspect, fit_use, source, start, end, cw, ch, box=box)
+        return pre + stage, {"box": box, "src": (src_w, src_h), **rinfo}
+    focus = motion_focus_x(source, start, end, box=box) if fit_use == SMART_FIT else None
     stage = pre + build_frame_stage_filter(lab, out_w, out_h, aspect, out_label, fit_mode=fit_use, crop_x_frac=focus)
     return stage, {"box": box, "fit": fit_use, "src": (src_w, src_h)}
 
@@ -10552,10 +12244,7 @@ with st.sidebar:
         clear_rendered_clips_only()
         st.rerun()
 
-    if st.button("🧹 Clean temporary files", width="stretch", key="clean_temp_btn",
-                 help="Removes leftover render scraps older than 10 minutes. Your videos and clips stay."):
-        n_tmp, mb_tmp = clean_temp_files()
-        st.success(f"Removed {n_tmp} file(s), {mb_tmp} MB.")
+    render_storage_panel()
 
     wipe_confirm = st.checkbox("Confirm full session wipe (deletes uploaded videos & clips)", key="confirm_wipe_ws")
     if st.button("🗑️ Wipe Entire Session", width="stretch", disabled=not wipe_confirm, key="clear_cur_ws_btn"):
@@ -11564,6 +13253,9 @@ elif page == "Brand Kit & Settings":
 
 
 # ----------------------------- PAGE 4: SAVED WORK ----------------------
+elif page == "Studio Tools":
+    render_studio_tools()
+
 elif page == "Saved Work":
     st.subheader("📁 Saved Work")
     st.caption(
