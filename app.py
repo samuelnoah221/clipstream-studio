@@ -644,6 +644,7 @@ def remove_video_slot(rem_idx: int) -> None:
             if bp.get("path") and Path(bp["path"]).exists():
                 Path(bp["path"]).unlink(missing_ok=True)
     st.session_state["source_videos"] = slots
+    st.session_state["_sources_cleared"] = not slots
     st.session_state["active_video_idx"] = max(0, min(len(slots) - 1, int(st.session_state.get("active_video_idx", 0) or 0)))
     sync_active_video_to_legacy_keys()
 
@@ -771,6 +772,28 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
     return payload
 
 
+def _keep_saved_sources(state_file: Path, payload: dict) -> None:
+    """A fresh/empty session must never wipe the source videos recorded in the last good save.
+    Only an explicit Remove / Wipe / New job (which sets _sources_cleared) may empty the list."""
+    try:
+        ss = st.session_state
+        if ss.pop("_sources_cleared", False):
+            return
+        if payload.get("source_videos") or not state_file.exists():
+            return
+        old = json.loads(state_file.read_text(encoding="utf-8"))
+        keep = [sl for sl in (old.get("source_videos") or [])
+                if isinstance(sl, dict) and sl.get("path") and Path(sl["path"]).exists()]
+        if keep:
+            payload["source_videos"] = keep
+            payload["active_video_idx"] = int(old.get("active_video_idx") or 0)
+            for k in ("source_video", "video_name", "video_info"):
+                if old.get(k) is not None and not payload.get(k):
+                    payload[k] = old[k]
+    except Exception:
+        pass
+
+
 def save_workspace_state(ws_key: str | None = None, checkpoint_label: str = "autosave") -> Path:
     key = normalize_workspace_code(ws_key or st.session_state.get("workspace_key") or "default_session")
     st.session_state["workspace_key"] = key
@@ -778,6 +801,7 @@ def save_workspace_state(ws_key: str | None = None, checkpoint_label: str = "aut
     state_file = wdir / "workspace_state.json"
     payload = _collect_state_payload(checkpoint_label=checkpoint_label)
     payload["workspace_key"] = key
+    _keep_saved_sources(state_file, payload)
     _atomic_write_json(state_file, payload)
     st.session_state["last_saved_at"] = f"{payload['saved_at']} ({checkpoint_label})"
     try:
@@ -819,6 +843,36 @@ def list_checkpoints(ws_key: str | None = None) -> list[dict]:
         except Exception:
             continue
     return out
+
+
+def _relocate_file(path_str: str, ws_key: str | None = None) -> str | None:
+    """Return a path that really exists for a saved file. If the saved path is gone (moved folder, new
+    workspace code), look for the same file name in every workspace folder instead of dropping it."""
+    try:
+        p = Path(path_str)
+        if p.exists():
+            return str(p)
+        name = p.name
+        dirs: list[Path] = []
+        if ws_key:
+            for root in _workspace_roots():
+                dirs.append(root / normalize_workspace_code(ws_key))
+        try:
+            dirs.append(workspace_dir(st.session_state.get("workspace_key") or "default_session"))
+        except Exception:
+            pass
+        for root in _workspace_roots():
+            try:
+                dirs += [d for d in root.iterdir() if d.is_dir()]
+            except Exception:
+                pass
+        for d in dirs:
+            cand = d / name
+            if cand.exists():
+                return str(cand)
+    except Exception:
+        pass
+    return None
 
 
 def apply_state_payload(data: dict) -> bool:
@@ -909,15 +963,25 @@ def apply_state_payload(data: dict) -> bool:
         st.session_state["mix_signatures"] = []
 
     valid_slots: list[dict] = []
+    missing_names: list[str] = []
     for sl in data.get("source_videos") or []:
-        if isinstance(sl, dict) and sl.get("path") and Path(sl["path"]).exists():
-            valid_parts = [
-                bp for bp in (sl.get("broken_parts") or [])
-                if isinstance(bp, dict) and bp.get("path") and Path(bp["path"]).exists()
-            ]
-            sl_copy = dict(sl)
-            sl_copy["broken_parts"] = valid_parts
-            valid_slots.append(sl_copy)
+        if not (isinstance(sl, dict) and sl.get("path")):
+            continue
+        real = _relocate_file(sl["path"], data.get("workspace_key"))
+        if real is None:
+            missing_names.append(str(sl.get("name") or Path(sl["path"]).name))
+            continue
+        valid_parts = []
+        for bp in (sl.get("broken_parts") or []):
+            if isinstance(bp, dict) and bp.get("path"):
+                bp_real = _relocate_file(bp["path"], data.get("workspace_key"))
+                if bp_real:
+                    valid_parts.append({**bp, "path": bp_real})
+        sl_copy = dict(sl)
+        sl_copy["path"] = real
+        sl_copy["broken_parts"] = valid_parts
+        valid_slots.append(sl_copy)
+    st.session_state["missing_source_names"] = missing_names
 
     if not valid_slots and data.get("source_video") and Path(data["source_video"]).exists():
         valid_slots.append({
@@ -1184,6 +1248,7 @@ def clear_workspace_data(ws_key: str, reset_session: bool = True) -> None:
     wdir.mkdir(parents=True, exist_ok=True)
     gc.collect()
     if reset_session:
+        st.session_state["_sources_cleared"] = True
         st.session_state["brief"] = ""
         st.session_state["brief_analysis"] = None
         st.session_state["campaign_feedback"] = None
@@ -11317,6 +11382,53 @@ init_state()
 maybe_auto_cleanup()
 persist_browser_workspace(st.session_state.get("workspace_key", ""))
 
+
+def _unattached_videos() -> list[Path]:
+    """Big video files sitting in this workspace folder that the project no longer lists as a source."""
+    try:
+        ws = workspace_dir(st.session_state.get("workspace_key", "default_session"))
+        prot = protected_paths()
+        out = []
+        for f in ws.iterdir():
+            if (f.is_file() and f.suffix.lower() in VIDEO_EXTS and str(f) not in prot
+                    and not any(t in f.name.lower() for t in ("stitch", "manual", "clip", "seg_", "joined_", "tlwork_"))
+                    and f.stat().st_size > 5 * 1048576):
+                out.append(f)
+        return sorted(out, key=lambda f: f.stat().st_mtime, reverse=True)
+    except Exception:
+        return []
+
+
+def render_source_recovery_notice() -> None:
+    ss = st.session_state
+    gone = ss.get("missing_source_names") or []
+    if gone:
+        st.warning("These source video(s) were in the saved project but the file is no longer on this server: "
+                   + ", ".join(f"`{n}`" for n in gone)
+                   + ". The rest of your project loaded. If your host restarts or clears its disk, uploads are lost, "
+                     "so upload the video again (or set CLIPSTREAM_DATA_DIR to a persistent folder).")
+    found = _unattached_videos()
+    if found and len(ss.get("source_videos") or []) < MAX_SOURCE_VIDEOS:
+        with st.container(border=True):
+            st.info(f"Found {len(found)} uploaded video(s) in this workspace that are not attached to the project.")
+            for i, f in enumerate(found[:3]):
+                if st.button(f"Re-attach {f.name} ({f.stat().st_size / 1048576:.0f} MB)", key=f"reattach_src_{i}"):
+                    try:
+                        slot = _make_video_slot(name=f.name, path=str(f), info=probe_video(str(f)))
+                        ss["source_videos"] = list(ss.get("source_videos") or []) + [slot]
+                        ss["missing_source_names"] = []
+                        sync_active_video_to_legacy_keys()
+                        save_workspace_state(checkpoint_label="reattached_video")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not attach it: {exc}")
+
+
+try:
+    render_source_recovery_notice()
+except Exception:
+    pass
+
 # ----------------------------- AUTO-CLEAN BLACK BARS (Shorts inside 16:9, letterboxed video...) ----------
 # A YouTube video or Short is often a vertical picture sitting inside a wider frame with black on the sides
 # (or a wide picture with black on top and bottom). Cutting a 9:16 clip straight from that frame would carry
@@ -11619,6 +11731,7 @@ def _cb_new_job() -> None:
             save_workspace_state(checkpoint_label="finished_job")
         except Exception:
             pass
+    ss["_sources_cleared"] = True
     for k, v in _job_defaults().items():
         ss[k] = v
     if not keep_logo:
