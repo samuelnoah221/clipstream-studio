@@ -175,8 +175,10 @@ HOOK_FILLER_STARTERS = {
 SMART_FIT = "Smart Fill (9:16 follows the action)"
 SMART_CROP = "Smart Crop (AI tracks faces & action)"
 MANUAL_CROP = "Manual Crop (pan / zoom / position)"
+FULL_SCREEN = "Full Screen (see everything, nothing cut)"
 FIT_MODES = [
     SMART_CROP,
+    FULL_SCREEN,
     SMART_FIT,
     "Fit All (Full Frame + Ambient Blur)",
     "Fit All (Pure Full Frame)",
@@ -3969,9 +3971,66 @@ REFRAME_DEFAULTS = {
     "reframe_zoom": 1.0,               # extra tightening on top of the fill crop (1.0 = none)
     "manual_crop_x": 50, "manual_crop_y": 40, "manual_crop_zoom": 1.0,
     "manual_pan_on": False, "manual_crop_x2": 50,
+    "smart_category": "🤖 Auto (any video)",
+    "fullscreen_bg": "Blurred video",
 }
 REFRAME_SUBJECTS = ["Auto (faces, people, action)", "Faces & people first", "Action / gameplay (motion)", "Centre only"]
 STATE_FIELDS += list(REFRAME_DEFAULTS.keys())
+
+FULL_SCREEN_BGS = ["Blurred video", "Black", "White"]
+CUSTOM_CATEGORY = "⚙️ Custom (my own settings)"
+
+
+def _cat(smooth="Balanced", subject=0, margin=8, fallback=True, fit=SMART_CROP) -> dict:
+    return {"vertical_fit_mode": fit, "reframe_smoothness": smooth, "reframe_subject": REFRAME_SUBJECTS[subject],
+            "reframe_safe_margin": margin, "reframe_auto_fallback": fallback, "reframe_zoom": 1.0}
+
+
+SMART_CATEGORIES = {
+    "🤖 Auto (any video)": _cat(),
+    "🎙 Talking head / vlog": _cat("Cinematic (slowest, smoothest)", 1, 10),
+    "🎧 Podcast / interview": _cat("Cinematic (slowest, smoothest)", 1, 12),
+    "🎮 Gameplay": _cat("Responsive (fast action)", 2, 8, False),
+    "⚽ Sports / action": _cat("Responsive (fast action)", 2, 12),
+    "💃 Dance / full body": _cat("Balanced", 0, 15),
+    "🖥 Full screen, nothing cut (tutorials, screen recordings)": _cat(fit=FULL_SCREEN),
+}
+
+
+def current_category() -> str:
+    """The category whose settings match what is set now, else Custom."""
+    ss = st.session_state
+    name = ss.get("smart_category")
+    preset = SMART_CATEGORIES.get(name)
+    if preset:
+        keys = ["vertical_fit_mode"] if preset["vertical_fit_mode"] == FULL_SCREEN else list(preset)
+        if all(ss.get(k, REFRAME_DEFAULTS.get(k)) == preset[k] for k in keys):
+            return name
+    return CUSTOM_CATEGORY
+
+
+def _apply_category(widget_key: str) -> None:
+    name = st.session_state.get(widget_key)
+    if name in SMART_CATEGORIES:
+        st.session_state["smart_category"] = name
+        for k, v in SMART_CATEGORIES[name].items():
+            st.session_state[k] = v
+
+
+def _push_setting(widget_key: str, canon: str) -> None:
+    st.session_state[canon] = st.session_state[widget_key]
+
+
+def render_category_picker(prefix: str) -> None:
+    ss = st.session_state
+    wk, bk = f"{prefix}_category_w", f"{prefix}_fsbg_w"
+    ss[wk] = current_category()
+    st.selectbox("Smart 9:16 category", list(SMART_CATEGORIES) + [CUSTOM_CATEGORY], key=wk,
+                 on_change=_apply_category, args=(wk,))
+    if ss.get("vertical_fit_mode") == FULL_SCREEN:
+        ss[bk] = ss.get("fullscreen_bg", FULL_SCREEN_BGS[0])
+        st.radio("Fill the space above and below with", FULL_SCREEN_BGS, horizontal=True, key=bk,
+                 on_change=_push_setting, args=(bk, "fullscreen_bg"))
 
 _CV_CACHE: dict = {}
 
@@ -4355,6 +4414,22 @@ def build_frame_stage_filter(
     crop_x_frac: float | None = None,
     reframe: dict | None = None,
 ) -> str:
+    if fit_mode == FULL_SCREEN:
+        # whole source picture, never cropped or stretched; only the empty space gets a background
+        bg = st.session_state.get("fullscreen_bg", "Blurred video")
+        square = "scale='trunc(iw*sar/2)*2':ih,setsar=1"
+        fit = f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+        if bg in ("Black", "White"):
+            return (f"[{in_label}]{square},{fit},pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color={bg.lower()},"
+                    f"setsar=1[{out_label}]")
+        bw, bh = out_w // 8 * 2, out_h // 8 * 2
+        return (
+            f"[{in_label}]{square},split[{out_label}_b0][{out_label}_f0];"
+            f"[{out_label}_b0]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+            f"gblur=sigma=6,scale={out_w}:{out_h},eq=brightness=-0.12,setsar=1[{out_label}_bg];"
+            f"[{out_label}_f0]{fit},setsar=1[{out_label}_fg];"
+            f"[{out_label}_bg][{out_label}_fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1[{out_label}]"
+        )
     if fit_mode in (SMART_CROP, MANUAL_CROP) and reframe:
         return build_reframe_filter(in_label, out_label, out_w, out_h, reframe)
     if fit_mode in ("Fill & Crop (9:16 Zoom)", SMART_FIT, SMART_CROP, MANUAL_CROP):
@@ -8831,11 +8906,11 @@ def quick_make_clips(seconds: float, count: int, mute: bool) -> tuple[int, list[
                 aspect="9:16 Vertical", resolution="720p HD", crf=22, logo=ss.get("logo_path"),
                 hook_banner_text=hook, hook_banner_duration=hook_banner_seconds(ss.get("hook_banner_scope")),
                 src_w=int(info.get("width") or 1280), src_h=int(info.get("height") or 720),
-                encode_preset="ultrafast", fit_mode=SMART_CROP, mute_original=mute, logo_watermark_mode=wm_mode,
+                encode_preset="ultrafast", fit_mode=ss.get("vertical_fit_mode") or SMART_CROP, mute_original=mute, logo_watermark_mode=wm_mode,
             )
             start = float(moments[0]["start"])
             meta = {**cand, "mode": "Quick Mode", "moments": moments, "start": start,
-                    "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": SMART_CROP,
+                    "end": round(start + seconds_planned, 1), "aspect": "9:16 Vertical", "fit_mode": ss.get("vertical_fit_mode") or SMART_CROP,
                     "logo_watermark_mode": wm_mode, "muted": mute, "hook": hook, "hook_enabled": bool(hook),
                     "subtitles_burned_en": False,
                     "logo_burned": bool(ss.get("logo_path") and Path(ss["logo_path"]).exists())}
@@ -8895,6 +8970,7 @@ def render_quick_mode() -> None:
     seconds = c1.number_input("Seconds per clip", float(MIN_CLIP_SECONDS), float(MAX_CLIP_SECONDS), 30.0, 1.0, key="quick_seconds")
     count = c2.number_input("Number of clips", 1, 6, 1, 1, key="quick_count")
     mute = st.checkbox("Mute original sound", key="quick_mute")
+    render_category_picker("quick")
     if st.button("✂️ Make clips", type="primary", width="stretch", key="quick_go",
                  disabled=not (ss.get("source_videos") and ffmpeg_ready())):
         made, errors = quick_make_clips(seconds, int(count), mute)
@@ -9908,35 +9984,39 @@ def _tab_reframe() -> None:
         st.info("Load a source video first (Auto-Clip or Manual Clip page) to preview how it will be framed.")
         return
     modes = {"Smart Crop (AI)": SMART_CROP, "Fit (letterbox, no crop)": "Letterbox Fit", "Blurred Background": AMBIENT_FIT,
-             "Manual Crop": MANUAL_CROP, "Full-frame fill (centre)": FILL_FIT, "Classic Smart Fill (single focus)": SMART_FIT}
+             "Manual Crop": MANUAL_CROP, "Full-frame fill (centre)": FILL_FIT, "Classic Smart Fill (single focus)": SMART_FIT,
+             "Full Screen (nothing cut)": FULL_SCREEN}
     cur = ss.get("vertical_fit_mode", SMART_CROP)
     cur_label = next((k for k, v in modes.items() if v == cur), "Smart Crop (AI)")
+    render_category_picker("rf")
     ss["rf_mode_w"] = cur_label
-    pick = st.radio("Framing mode (used for every clip you render)", list(modes), horizontal=True, key="rf_mode_w")
-    if modes[pick] != cur:
-        ss["vertical_fit_mode"] = modes[pick]
-        st.rerun()
-    mode = modes[pick]
+
+    def _push_mode():
+        ss["vertical_fit_mode"] = modes[ss["rf_mode_w"]]
+
+    st.radio("Framing mode (used for every clip you render)", list(modes), horizontal=True, key="rf_mode_w",
+             on_change=_push_mode)
+    mode = cur
     if mode == SMART_CROP:
         a, b, c = st.columns(3)
         _bind("rf_smooth_w", "reframe_smoothness", "Balanced"); _bind("rf_subj_w", "reframe_subject", REFRAME_SUBJECTS[0])
         _bind("rf_margin_w", "reframe_safe_margin", 8)
-        ss["reframe_smoothness"] = a.selectbox("Camera smoothness", list(REFRAME_SMOOTHNESS), key="rf_smooth_w")
-        ss["reframe_subject"] = b.selectbox("Follow", REFRAME_SUBJECTS, key="rf_subj_w")
-        ss["reframe_safe_margin"] = c.slider("Safe margin around faces / action (%)", 0, 25, key="rf_margin_w")
+        a.selectbox("Camera smoothness", list(REFRAME_SMOOTHNESS), key="rf_smooth_w", on_change=_push_setting, args=("rf_smooth_w", "reframe_smoothness"))
+        b.selectbox("Follow", REFRAME_SUBJECTS, key="rf_subj_w", on_change=_push_setting, args=("rf_subj_w", "reframe_subject"))
+        c.slider("Safe margin around faces / action (%)", 0, 25, key="rf_margin_w", on_change=_push_setting, args=("rf_margin_w", "reframe_safe_margin"))
         _bind("rf_fb_w", "reframe_auto_fallback", True); _bind("rf_zoom_w", "reframe_zoom", 1.0)
-        ss["reframe_auto_fallback"] = st.checkbox("Auto-switch to Blurred Background if cropping would cut off faces or key action", key="rf_fb_w")
-        ss["reframe_zoom"] = st.slider("Tighten framing (extra zoom)", 1.0, 2.0, step=0.05, key="rf_zoom_w")
+        st.checkbox("Auto-switch to Blurred Background if cropping would cut off faces or key action", key="rf_fb_w", on_change=_push_setting, args=("rf_fb_w", "reframe_auto_fallback"))
+        st.slider("Tighten framing (extra zoom)", 1.0, 2.0, step=0.05, key="rf_zoom_w", on_change=_push_setting, args=("rf_zoom_w", "reframe_zoom"))
     elif mode == MANUAL_CROP:
         a, b, c = st.columns(3)
         _bind("rf_mx_w", "manual_crop_x", 50); _bind("rf_my_w", "manual_crop_y", 40); _bind("rf_mz_w", "manual_crop_zoom", 1.0)
-        ss["manual_crop_x"] = a.slider("Position left ↔ right (%)", 0, 100, key="rf_mx_w")
-        ss["manual_crop_y"] = b.slider("Position top ↔ bottom (%)", 0, 100, key="rf_my_w")
-        ss["manual_crop_zoom"] = c.slider("Zoom", 1.0, 4.0, step=0.05, key="rf_mz_w")
+        a.slider("Position left ↔ right (%)", 0, 100, key="rf_mx_w", on_change=_push_setting, args=("rf_mx_w", "manual_crop_x"))
+        b.slider("Position top ↔ bottom (%)", 0, 100, key="rf_my_w", on_change=_push_setting, args=("rf_my_w", "manual_crop_y"))
+        c.slider("Zoom", 1.0, 4.0, step=0.05, key="rf_mz_w", on_change=_push_setting, args=("rf_mz_w", "manual_crop_zoom"))
         _bind("rf_pan_w", "manual_pan_on", False); _bind("rf_mx2_w", "manual_crop_x2", 50)
-        ss["manual_pan_on"] = st.checkbox("Slow pan over the clip (ends at the position below)", key="rf_pan_w")
+        st.checkbox("Slow pan over the clip (ends at the position below)", key="rf_pan_w", on_change=_push_setting, args=("rf_pan_w", "manual_pan_on"))
         if ss["manual_pan_on"]:
-            ss["manual_crop_x2"] = st.slider("Pan ends at (%)", 0, 100, key="rf_mx2_w")
+            st.slider("Pan ends at (%)", 0, 100, key="rf_mx2_w", on_change=_push_setting, args=("rf_mx2_w", "manual_crop_x2"))
     # live preview
     sidx = 0
     if len(slots) > 1:
@@ -10405,9 +10485,9 @@ def cm_effective_fit() -> str:
         fit = ss.get("vertical_fit_mode") or SMART_CROP
     if fit not in FIT_MODES:
         fit = SMART_CROP
-    if ss.get("cm_block_blur") and fit in (AMBIENT_FIT, "Fit All (Pure Full Frame)"):
+    if ss.get("cm_block_blur") and fit in (AMBIENT_FIT, FULL_SCREEN, "Fit All (Pure Full Frame)"):
         fit = SMART_CROP
-    if ss.get("cm_block_letterbox") and fit in ("Letterbox Fit", "Fit All (Pure Full Frame)", AMBIENT_FIT):
+    if ss.get("cm_block_letterbox") and fit in ("Letterbox Fit", "Fit All (Pure Full Frame)", AMBIENT_FIT, FULL_SCREEN):
         fit = SMART_CROP
     return fit
 
@@ -10626,7 +10706,7 @@ def cm_generate() -> tuple[list[dict], list[str], list[str]]:
             warns.append("No prompt rules were parsed, so the settings below are used exactly as they are.")
         cm_apply_to_app_settings()
         fit = cm_effective_fit()
-        if ss.get("cm_frame_fit") in (AMBIENT_FIT, "Letterbox Fit", "Fit All (Pure Full Frame)") and fit != ss.get("cm_frame_fit"):
+        if ss.get("cm_frame_fit") in (AMBIENT_FIT, FULL_SCREEN, "Letterbox Fit", "Fit All (Pure Full Frame)") and fit != ss.get("cm_frame_fit"):
             warns.append("Your rules forbid blurred / letterbox framing, so Smart Crop was used instead.")
         durs = [float((s.get("info") or {}).get("duration") or 0) for s in slots]
         try:
@@ -10850,7 +10930,7 @@ def render_prompt_campaign() -> None:
     st.markdown("**2 · Review the settings** (change anything before you generate)")
     if ss.get("cm_found"):
         st.caption("Read from your prompt: " + ", ".join(ss["cm_found"]))
-    fit_options = [CM_KEEP] + [f for f in FIT_MODES if not ((ss.get("cm_block_blur") or ss.get("cm_block_letterbox")) and f in (AMBIENT_FIT, "Letterbox Fit", "Fit All (Pure Full Frame)"))]
+    fit_options = [CM_KEEP] + [f for f in FIT_MODES if not ((ss.get("cm_block_blur") or ss.get("cm_block_letterbox")) and f in (AMBIENT_FIT, FULL_SCREEN, "Letterbox Fit", "Fit All (Pure Full Frame)"))]
     if ss.get("cm_frame_fit") not in fit_options:
         ss["cm_frame_fit"] = SMART_CROP if SMART_CROP in fit_options else CM_KEEP
     _cm_sync("cm_w_fit", "cm_frame_fit")
@@ -11576,6 +11656,9 @@ def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: in
     """Frame stage that first trims black bars (if any) and then reshapes. Returns (filter, info)."""
     if fit_override:
         fit_mode = fit_override
+    if fit_mode == FULL_SCREEN:      # skip bar trimming too: the whole frame must stay
+        return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=fit_mode),
+                {"box": None, "fit": fit_mode, "src": (src_w, src_h)})
     smart = fit_mode in (SMART_CROP, MANUAL_CROP) and aspect != "Keep original"
     if not auto_clean_enabled() or aspect == "Keep original":
         if smart:
@@ -13672,6 +13755,7 @@ elif page == "Campaign & Auto-Clipper":
                 key="wf_sharp_res",
             )
         with q_col2:
+            render_category_picker("wf")
             fit_mode = st.selectbox("9:16 Frame Fit", FIT_MODES, key="vertical_fit_mode")
             st.checkbox("🧼 Auto-clean black bars", key="auto_clean_bars",
                         help="Finds black bars in the source (a Short inside a 16:9 frame, letterboxing...), trims them, reshapes the clip "
