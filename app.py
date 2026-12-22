@@ -176,7 +176,9 @@ SMART_FIT = "Smart Fill (9:16 follows the action)"
 SMART_CROP = "Smart Crop (AI tracks faces & action)"
 MANUAL_CROP = "Manual Crop (pan / zoom / position)"
 FULL_SCREEN = "Full Screen (see everything, nothing cut)"
+AUTO_ZOOM = "Auto Zoom (zooms in and out by itself)"
 FIT_MODES = [
+    AUTO_ZOOM,
     SMART_CROP,
     FULL_SCREEN,
     SMART_FIT,
@@ -272,7 +274,7 @@ LS_KEYS = {
 LS_HEX_KEYS = ("ls_hook_text", "ls_hook_box", "ls_cap_text", "ls_cap_box", "ls_cap_hl")
 
 BASE_LOOK = {
-    "vertical_fit_mode": SMART_CROP, "logo_position": LOGO_POSITIONS[0], "logo_size_pct": 12.0,
+    "vertical_fit_mode": AUTO_ZOOM, "logo_position": LOGO_POSITIONS[0], "logo_size_pct": 12.0,
     "logo_opacity": 90, "logo_watermark_mode": "Standard Corner (Subtle)",
     "caption_look": CAPTION_LOOKS[0], "onscreen_caption_size": 32,
     **STYLE_DEFAULTS,
@@ -3987,7 +3989,7 @@ def _cat(smooth="Balanced", subject=0, margin=8, fallback=True, fit=SMART_CROP) 
 
 
 SMART_CATEGORIES = {
-    "🤖 Auto (any video)": _cat(),
+    "🤖 Auto (any video)": _cat(fit=AUTO_ZOOM),
     "🎙 Talking head / vlog": _cat("Cinematic (slowest, smoothest)", 1, 10),
     "🎧 Podcast / interview": _cat("Cinematic (slowest, smoothest)", 1, 12),
     "🎮 Gameplay": _cat("Responsive (fast action)", 2, 8, False),
@@ -4323,6 +4325,109 @@ def _kf_expr(kf: list[tuple[float, float]]) -> str:
     return f"if(lt(t,{kf[0][0]:.2f}),{kf[0][1]:.4f},{expr})"
 
 
+def plan_auto_zoom(frames, fps: float, an: dict, wmin: float, smoothness: str, margin_pct: float) -> dict:
+    """Keyframes for how much of the source width to show (w) and where (c), decided shot by shot."""
+    import numpy as np
+    n = len(frames)
+    if n == 0:        # nothing to judge: show everything rather than risk cutting it
+        return {"zkf": [(0.0, 1.0)], "ckf": [(0.0, 0.5)], "cuts": 0}
+    sw = frames.shape[2]
+    gray = frames.astype(np.float32).mean(axis=3)
+    m = max(0.0, min(0.25, margin_pct / 100.0))
+
+    def span(col):                       # columns holding the middle 94% of the energy
+        total = float(col.sum())
+        if total <= 1e-3:
+            return None
+        cum = np.cumsum(col) / total
+        return np.searchsorted(cum, 0.03) / sw, min(1.0, (np.searchsorted(cum, 0.97) + 1) / sw)
+
+    cuts = [0] + [i for i in range(1, n) if float(np.abs(gray[i] - gray[i - 1]).mean()) > 38.0] + [n]
+    cuts = sorted(set(cuts))
+    need, cen = np.ones(n), np.full(n, 0.5)
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        faces = [i for i in range(a, b) if not np.isnan(an["lo"][i])]
+        for i in range(a, b):
+            if faces:                    # people in this shot: frame them (hold the nearest detection)
+                j = min(faces, key=lambda k: abs(k - i))
+                lo, hi = float(an["lo"][j]), float(an["hi"][j])
+                width = (hi - lo) * 1.6 / (1.0 - 2.0 * m)
+                if hi - lo < 0.15 and i > a:          # small face (facecam, far away): don't lose wide action
+                    d = np.abs(gray[i] - gray[i - 1])
+                    moving = span(np.where(d > 14.0, d, 0.0).sum(axis=0))
+                    if moving and moving[1] - moving[0] > 0.6:
+                        lo, hi, width = min(lo, moving[0]), max(hi, moving[1]), 1.0
+            else:                        # no faces: keep text, screens, products and movement in view
+                e = np.abs(np.diff(gray[i], axis=1))
+                col = np.where(e > 12.0, e, 0.0).sum(axis=0)
+                if i > a:
+                    d = np.abs(gray[i] - gray[i - 1])[:, 1:]
+                    col = col + np.where(d > 14.0, d, 0.0).sum(axis=0)
+                sp = span(col)
+                lo, hi = sp if sp else (0.0, 1.0)
+                width = (hi - lo) / (1.0 - m)
+            if width > 0.78:                  # nearly the whole picture matters: show all of it
+                width = 1.0
+            need[i] = min(1.0, max(wmin, width))
+            cen[i] = 0.5 * (lo + hi)
+
+    rate = {"Cinematic (slowest, smoothest)": 0.14, "Balanced": 0.24, "Responsive (fast action)": 0.45}.get(smoothness, 0.24)
+    zkf, ckf = [], []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        t0, t1 = a / fps, max(a / fps + 0.1, (b - 1) / fps)
+        tg = np.arange(t0, t1 + 1e-6, 0.25)
+        look = int(round(fps))           # widen ahead of time, tighten only after a moment
+        wide = np.array([need[max(a, i - look):min(b, i + look + 1)].max() for i in range(a, b)])
+        ts = np.arange(a, b) / fps
+        wt, ct = np.interp(tg, ts, wide), np.interp(tg, ts, cen[a:b])
+        w, c = float(np.median(wt[:6])), float(np.median(ct[:6]))
+        for k, t in enumerate(tg):
+            if abs(wt[k] - w) > 0.05:
+                w += float(np.clip(wt[k] - w, -rate * 0.25, rate * 0.25))
+            if abs(ct[k] - c) > 0.04:
+                c += float(np.clip(ct[k] - c, -rate * 0.25, rate * 0.25))
+            c_in = float(np.clip(c, w / 2, 1.0 - w / 2)) if w < 1.0 else 0.5
+            start_t = float(t) if k or not a else float(t) + 0.01   # snap at a camera cut, no glide
+            if k == 0 and a and zkf:
+                zkf.append((round(float(t) - 0.04, 2), zkf[-1][1]))
+                ckf.append((round(float(t) - 0.04, 2), ckf[-1][1]))
+            zkf.append((round(start_t, 2), round(w, 4)))
+            ckf.append((round(start_t, 2), round(c_in, 4)))
+
+    def thin(kf, limit=40):              # drop points on flat stretches, then cap the expression length
+        tol = 0.006
+        while True:
+            out = [kf[0]]
+            for prev, cur, nxt in zip(kf, kf[1:], kf[2:]):
+                if abs(cur[1] - out[-1][1]) > tol or abs(nxt[1] - cur[1]) > tol:
+                    out.append(cur)
+            if len(kf) > 1:
+                out.append(kf[-1])
+            if len(out) <= limit:
+                return out
+            tol *= 1.6
+
+    return {"zkf": thin(zkf), "ckf": thin(ckf), "cuts": len(cuts) - 2}
+
+
+def build_auto_zoom_filter(in_label: str, out_label: str, out_w: int, out_h: int, plan: dict) -> str:
+    """Moving zoom: the picture is resized every frame and laid over a blurred copy, so nothing is ever black."""
+    wx, cx = _kf_expr(plan["zkf"]), _kf_expr(plan["ckf"])
+    ar = float(plan["src_ar"])
+    fy = max(0.0, min(1.0, float(plan.get("fy", 0.4))))
+    bw, bh = out_w // 8 * 2, out_h // 8 * 2
+    p = out_label
+    return (
+        f"[{in_label}]scale='trunc(iw*sar/2)*2':ih,setsar=1,split[{p}_b0][{p}_f0];"
+        f"[{p}_b0]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+        f"gblur=sigma=6,scale={out_w}:{out_h},eq=brightness=-0.12,setsar=1[{p}_bg];"
+        f"[{p}_f0]scale=w='2*trunc({out_w}/({wx})/2)':h='2*trunc({out_w}/({wx})/{ar:.5f}/2)':eval=frame:flags=bicubic,"
+        f"setsar=1[{p}_fg];"
+        f"[{p}_bg][{p}_fg]overlay=x='min(0,max(W-w,W/2-({cx})*w))':y='if(gt(h,H),(H-h)*{fy:.3f},(H-h)/2)'"
+        f":eval=frame:shortest=1,setsar=1[{p}]"
+    )
+
+
 def _src_dims_for_plan(source: str, box, src_w: int, src_h: int) -> tuple[int, int]:
     if box:
         return int(box[0]), int(box[1])
@@ -4358,6 +4463,20 @@ def plan_reframe(source: str, start: float, end: float, cw: int, ch: int, out_w:
             dur = max(0.5, float(end) - float(start))
             plan.update(kf=[(0.0, x1), (dur, x2)] if x2 != x1 else [(0.0, x1)], fy=max(0.0, min(1.0, float(cfg["manual_crop_y"]) / 100.0)),
                         zoom=z, note="Manual crop" + (f" (pan {x1 * 100:.0f}% → {x2 * 100:.0f}%)" if x2 != x1 else ""), has_signal=True)
+        elif mode == AUTO_ZOOM and src_ar > tgt_ar * 1.03:
+            tight = max(1.0, min(2.0, float(cfg["reframe_zoom"])))
+            sw = 192
+            sh = min(360, max(36, int(round(sw * ch / cw / 2)) * 2))
+            frames, fps = _scan_frames(source, start, end, box, sw, sh, max_frames=240)
+            an = analyse_subjects(frames, cfg["reframe_subject"])
+            az = plan_auto_zoom(frames, fps, an, (tgt_ar / src_ar) / tight, cfg["reframe_smoothness"],
+                                float(cfg["reframe_safe_margin"]))
+            fy_arr, fy_ok = _fill_nan(an["fy"])
+            widths = [v for _, v in az["zkf"]]
+            plan.update(mode="autozoom", zkf=az["zkf"], ckf=az["ckf"], kf=az["ckf"], src_ar=src_ar,
+                        fy=float(fy_arr.mean()) if fy_ok else 0.4, has_signal=True,
+                        note=f"Auto Zoom · showing {min(widths) * 100:.0f}% to {max(widths) * 100:.0f}% of the width"
+                             + (f", {az['cuts']} camera cut(s) followed" if az["cuts"] else ""))
         elif cfg["reframe_subject"] == "Centre only" or abs(src_ar - tgt_ar) / tgt_ar < 0.03:
             plan.update(note="Centred (picture already the target shape)" if abs(src_ar - tgt_ar) / tgt_ar < 0.03 else "Centred")
         else:
@@ -4430,9 +4549,11 @@ def build_frame_stage_filter(
             f"[{out_label}_f0]{fit},setsar=1[{out_label}_fg];"
             f"[{out_label}_bg][{out_label}_fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1[{out_label}]"
         )
-    if fit_mode in (SMART_CROP, MANUAL_CROP) and reframe:
+    if fit_mode == AUTO_ZOOM and reframe and reframe.get("zkf"):
+        return build_auto_zoom_filter(in_label, out_label, out_w, out_h, reframe)
+    if fit_mode in (SMART_CROP, MANUAL_CROP, AUTO_ZOOM) and reframe:
         return build_reframe_filter(in_label, out_label, out_w, out_h, reframe)
-    if fit_mode in ("Fill & Crop (9:16 Zoom)", SMART_FIT, SMART_CROP, MANUAL_CROP):
+    if fit_mode in ("Fill & Crop (9:16 Zoom)", SMART_FIT, SMART_CROP, MANUAL_CROP, AUTO_ZOOM):
         fx = 0.5 if crop_x_frac is None else max(0.0, min(1.0, float(crop_x_frac)))
         return (
             f"[{in_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
@@ -6372,7 +6493,7 @@ def init_state():
         "subtitle_language": "English (Default)",
         "onscreen_caption_size": 32,
         "subtitle_accent_colour": "Creator Yellow",
-        "vertical_fit_mode": SMART_CROP,
+        "vertical_fit_mode": AUTO_ZOOM,
         "logo_watermark_mode": "Standard Corner (Subtle)",
         "logo_position": LOGO_POSITIONS[0],
         "logo_size_pct": 12.0,
@@ -9983,7 +10104,7 @@ def _tab_reframe() -> None:
     if not slots:
         st.info("Load a source video first (Auto-Clip or Manual Clip page) to preview how it will be framed.")
         return
-    modes = {"Smart Crop (AI)": SMART_CROP, "Fit (letterbox, no crop)": "Letterbox Fit", "Blurred Background": AMBIENT_FIT,
+    modes = {"Auto Zoom": AUTO_ZOOM, "Smart Crop (AI)": SMART_CROP, "Fit (letterbox, no crop)": "Letterbox Fit", "Blurred Background": AMBIENT_FIT,
              "Manual Crop": MANUAL_CROP, "Full-frame fill (centre)": FILL_FIT, "Classic Smart Fill (single focus)": SMART_FIT,
              "Full Screen (nothing cut)": FULL_SCREEN}
     cur = ss.get("vertical_fit_mode", SMART_CROP)
@@ -9997,7 +10118,7 @@ def _tab_reframe() -> None:
     st.radio("Framing mode (used for every clip you render)", list(modes), horizontal=True, key="rf_mode_w",
              on_change=_push_mode)
     mode = cur
-    if mode == SMART_CROP:
+    if mode in (SMART_CROP, AUTO_ZOOM):
         a, b, c = st.columns(3)
         _bind("rf_smooth_w", "reframe_smoothness", "Balanced"); _bind("rf_subj_w", "reframe_subject", REFRAME_SUBJECTS[0])
         _bind("rf_margin_w", "reframe_safe_margin", 8)
@@ -10273,7 +10394,7 @@ def parse_prompt_rules(text: str) -> dict:
             elif not cleaning and not m.group(0).lower().startswith("black"):
                 want_letter = True
         if out["block_blur"] or out["block_letterbox"] or smart:
-            out["frame_fit"] = SMART_CROP
+            out["frame_fit"] = SMART_CROP if (out["block_blur"] or out["block_letterbox"]) else AUTO_ZOOM
         elif want_blur:
             out["frame_fit"] = AMBIENT_FIT
         elif want_letter:
@@ -10415,7 +10536,7 @@ def merge_llm_into_rules(rules: dict, llm: dict | None) -> dict:
         return rules
     r = dict(rules)
     r["found"] = list(rules["found"])
-    fit = {"smart_crop": SMART_CROP, "blurred_background": AMBIENT_FIT, "letterbox": "Letterbox Fit"}.get(str(llm.get("frame_fit") or ""))
+    fit = {"smart_crop": AUTO_ZOOM, "blurred_background": AMBIENT_FIT, "letterbox": "Letterbox Fit"}.get(str(llm.get("frame_fit") or ""))
     if r["frame_fit"] is None and fit:
         r["frame_fit"] = fit
         r["found"].append("frame fit (AI)")
@@ -10485,9 +10606,9 @@ def cm_effective_fit() -> str:
         fit = ss.get("vertical_fit_mode") or SMART_CROP
     if fit not in FIT_MODES:
         fit = SMART_CROP
-    if ss.get("cm_block_blur") and fit in (AMBIENT_FIT, FULL_SCREEN, "Fit All (Pure Full Frame)"):
+    if ss.get("cm_block_blur") and fit in (AMBIENT_FIT, FULL_SCREEN, AUTO_ZOOM, "Fit All (Pure Full Frame)"):
         fit = SMART_CROP
-    if ss.get("cm_block_letterbox") and fit in ("Letterbox Fit", "Fit All (Pure Full Frame)", AMBIENT_FIT, FULL_SCREEN):
+    if ss.get("cm_block_letterbox") and fit in ("Letterbox Fit", "Fit All (Pure Full Frame)", AMBIENT_FIT, FULL_SCREEN, AUTO_ZOOM):
         fit = SMART_CROP
     return fit
 
@@ -10930,7 +11051,7 @@ def render_prompt_campaign() -> None:
     st.markdown("**2 · Review the settings** (change anything before you generate)")
     if ss.get("cm_found"):
         st.caption("Read from your prompt: " + ", ".join(ss["cm_found"]))
-    fit_options = [CM_KEEP] + [f for f in FIT_MODES if not ((ss.get("cm_block_blur") or ss.get("cm_block_letterbox")) and f in (AMBIENT_FIT, FULL_SCREEN, "Letterbox Fit", "Fit All (Pure Full Frame)"))]
+    fit_options = [CM_KEEP] + [f for f in FIT_MODES if not ((ss.get("cm_block_blur") or ss.get("cm_block_letterbox")) and f in (AMBIENT_FIT, FULL_SCREEN, AUTO_ZOOM, "Letterbox Fit", "Fit All (Pure Full Frame)"))]
     if ss.get("cm_frame_fit") not in fit_options:
         ss["cm_frame_fit"] = SMART_CROP if SMART_CROP in fit_options else CM_KEEP
     _cm_sync("cm_w_fit", "cm_frame_fit")
@@ -11630,7 +11751,7 @@ def clean_fit_mode(fit_mode: str, cw: int, ch: int, out_w: int, out_h: int) -> s
         ratio = max(ca, tgt) / min(ca, tgt)
     except Exception:
         return fit_mode
-    if fit_mode in (SMART_CROP, MANUAL_CROP):
+    if fit_mode in (SMART_CROP, MANUAL_CROP, AUTO_ZOOM):
         return fit_mode                       # these always fill the frame; the reframe engine decides on any fallback
     if ratio <= 1.15:                       # picture already (almost) the target shape: fill it, tiny crop
         return SMART_FIT if fit_mode == SMART_FIT else FILL_FIT
@@ -11659,7 +11780,7 @@ def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: in
     if fit_mode == FULL_SCREEN:      # skip bar trimming too: the whole frame must stay
         return (build_frame_stage_filter(in_label, out_w, out_h, aspect, out_label, fit_mode=fit_mode),
                 {"box": None, "fit": fit_mode, "src": (src_w, src_h)})
-    smart = fit_mode in (SMART_CROP, MANUAL_CROP) and aspect != "Keep original"
+    smart = fit_mode in (SMART_CROP, MANUAL_CROP, AUTO_ZOOM) and aspect != "Keep original"
     if not auto_clean_enabled() or aspect == "Keep original":
         if smart:
             stage, rinfo = _reframe_stage(in_label, out_label, out_w, out_h, aspect, fit_mode, source, start, end,
@@ -11676,7 +11797,7 @@ def build_clean_frame_stage(in_label: str, out_label: str, out_w: int, out_h: in
     if box:
         pre = f"[{in_label}]crop={box[0]}:{box[1]}:{box[2]}:{box[3]},setsar=1[{out_label}_trim];"
         lab = f"{out_label}_trim"
-    if fit_use in (SMART_CROP, MANUAL_CROP):
+    if fit_use in (SMART_CROP, MANUAL_CROP, AUTO_ZOOM):
         stage, rinfo = _reframe_stage(lab, out_label, out_w, out_h, aspect, fit_use, source, start, end, cw, ch, box=box)
         return pre + stage, {"box": box, "src": (src_w, src_h), **rinfo}
     focus = motion_focus_x(source, start, end, box=box) if fit_use == SMART_FIT else None
