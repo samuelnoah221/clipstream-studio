@@ -765,6 +765,9 @@ def _collect_state_payload(checkpoint_label: str = "autosave") -> dict:
         payload[k] = st.session_state.get(k, dv)
     for k, dv in STUDIO_STATE_KEYS.items():
         payload[k] = json.loads(json.dumps(st.session_state.get(k, dv), default=str))
+    for k, dv in CM_DEFAULTS.items():
+        if k != "cm_msgs":
+            payload[k] = json.loads(json.dumps(st.session_state.get(k, dv), default=str))
     return payload
 
 
@@ -849,6 +852,12 @@ def apply_state_payload(data: dict) -> bool:
         st.session_state["timeline_state"] = {}
     st.session_state["export_results"] = [r for r in (st.session_state.get("export_results") or [])
                                           if isinstance(r, dict) and r.get("path") and Path(r["path"]).exists()]
+    for _ck, _cv in CM_DEFAULTS.items():
+        if st.session_state.get(_ck) is None:
+            st.session_state[_ck] = json.loads(json.dumps(_cv))
+    st.session_state["cm_msgs"] = []
+    st.session_state["cm_results"] = [r for r in (st.session_state.get("cm_results") or [])
+                                      if isinstance(r, dict) and r.get("path") and Path(r["path"]).exists()]
     st.session_state.pop("_reframe_cache", None)
     st.session_state.pop("_qc_cache", None)
     if st.session_state.get("caption_look") not in CAPTION_LOOKS:
@@ -6269,6 +6278,8 @@ def init_state():
         defaults.setdefault(k, v)
     for k, v in STUDIO_STATE_KEYS.items():
         defaults.setdefault(k, json.loads(json.dumps(v)))
+    for k, v in CM_DEFAULTS.items():
+        defaults.setdefault(k, json.loads(json.dumps(v)))
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
@@ -10057,8 +10068,820 @@ def render_studio_tools() -> None:
             st.error(f"Export hit a problem: {exc}")
 
 
+# =====================================================================================
+# PROMPT-DRIVEN CAMPAIGN MODE: paste any campaign prompt -> parse -> review -> generate -> caption box
+# =====================================================================================
+CM_KEEP = "(keep my current setting)"
+CM_DEFAULTS = {
+    "cm_prompt": "", "cm_frame_fit": CM_KEEP, "cm_block_blur": False, "cm_block_letterbox": False,
+    "cm_auto_clean": True, "cm_subs_on": False, "cm_min_len": 15.0, "cm_max_len": 60.0,
+    "cm_hook_seconds": 2.0, "cm_hook_peak": True, "cm_tags": "", "cm_disclosure": "", "cm_hook_text": "",
+    "cm_use_llm": False, "cm_count": 1, "cm_resolution": "720p HD", "cm_found": [], "cm_msgs": [],
+    "cm_parsed": False, "cm_results": [],
+}
+STATE_FIELDS += [k for k in CM_DEFAULTS if k != "cm_msgs"]
+
+_CM_NEG = re.compile(r"\b(no|not|never|without|avoid|ban(?:ned)?|don'?t|do not|zero|strictly no|nothing)\b[^.\n]*$", re.I)
+_CM_BLUR = re.compile(r"blur(?:red|ry)?[\s-]*(?:background|bg|backdrop)|ambient[\s-]*blur|fit[\s-]*to[\s-]*frame|fit[\s-]*all", re.I)
+_CM_LETTER = re.compile(r"letter[\s-]*box(?:ed|ing)?|pillar[\s-]*box(?:ed|ing)?|black\s+bars?|black\s+borders?", re.I)
+_CM_HANDLE = re.compile(r"(?<![\w@.])@[A-Za-z0-9_.]{2,30}")
+_CM_URL = re.compile(r"\bhttps?://[^\s)\]>\"'`,]+|\b(?:[a-z0-9-]+\.)+(?:tv|com|gg|net|org|co|ly|me|be|app)/[A-Za-z0-9_./-]+", re.I)
+_CM_HASH = re.compile(r"(?<![\w/&#])#[A-Za-z0-9_]{2,40}")
+_CM_TAG_LINE = re.compile(r"\btags?\b|\btagging\b|hashtag|payout|qualif|eligib|mandatory|must include|include\b|credit|mention", re.I)
+
+
+def _cm_negated(low: str, idx: int, window: int = 32) -> bool:
+    seg = low[max(0, idx - window):idx]
+    seg = seg.split("\n")[-1]
+    return bool(_CM_NEG.search(seg))
+
+
+def _cm_secs(num: str, unit: str) -> float:
+    v = float(num)
+    return v * 60.0 if unit.lower().startswith("min") else v
+
+
+def parse_prompt_rules(text: str) -> dict:
+    """Pure regex / keyword reader (no network, never raises). Returns what it found; unknown fields stay None / empty."""
+    out = {"frame_fit": None, "block_blur": False, "block_letterbox": False, "auto_clean_black_bars": None, "subtitles_on": None,
+           "min_len": None, "max_len": None, "hook_seconds": None, "hook_priority": None, "mandatory_tags": [],
+           "disclosure_text": "", "found": [], "warnings": []}
+    t = str(text or "")
+    if not t.strip():
+        out["warnings"].append("The prompt is empty.")
+        return out
+    try:
+        low = t.lower()
+        # ---------- frame fit ----------
+        smart = bool(re.search(r"smart[\s-]*crop|full[\s-]*screen\s*9\s*:\s*16|fill(?:s|ing)?\s+the\s+(?:whole\s+)?(?:frame|screen)|9\s*:\s*16\s+vertical\s+only", low))
+        want_blur = want_letter = False
+        for m in _CM_BLUR.finditer(low):
+            if _cm_negated(low, m.start()):
+                out["block_blur"] = True
+            else:
+                want_blur = True
+        for m in _CM_LETTER.finditer(low):
+            ctx = low[max(0, m.start() - 30):m.start()]
+            cleaning = bool(re.search(r"auto[\s-]*clean|clean|remove|trim|crop(?:\s+out)?|strip|get rid of", ctx))
+            if _cm_negated(low, m.start()):
+                out["block_letterbox"] = True
+            elif not cleaning and not m.group(0).lower().startswith("black"):
+                want_letter = True
+        if out["block_blur"] or out["block_letterbox"] or smart:
+            out["frame_fit"] = SMART_CROP
+        elif want_blur:
+            out["frame_fit"] = AMBIENT_FIT
+        elif want_letter:
+            out["frame_fit"] = "Letterbox Fit"
+        if out["frame_fit"]:
+            out["found"].append("frame fit")
+        # ---------- black-bar auto clean ----------
+        m = re.search(r"auto[\s-]*clean[^.\n]{0,25}?black[\s-]*bars?[^.\n:]{0,10}[:\-]?\s*(on|off|yes|no|enabled|disabled)\b", low)
+        if m:
+            out["auto_clean_black_bars"] = m.group(1) in ("on", "yes", "enabled")
+        elif re.search(r"(?:remove|clean|trim|crop out|get rid of)[^.\n]{0,20}black[\s-]*(?:bars?|borders?)", low) or out["block_letterbox"]:
+            out["auto_clean_black_bars"] = True
+        if out["auto_clean_black_bars"] is not None:
+            out["found"].append("black-bar cleanup")
+        # ---------- subtitles ----------
+        sub_term = re.compile(r"subtitles?|on[\s-]*screen\s+captions?|burned[\s-]*in\s+(?:\w+\s+)?captions?|closed\s+captions?|captions?\s+burned", re.I)
+        verdicts = []
+        for m in sub_term.finditer(low):
+            rest = low[m.end():m.end() + 60].split("\n")[0]
+            rest = re.split(r"[.;]", rest)[0] if re.search(r"\b(on|off)\b", re.split(r"[.;]", rest)[0]) else rest
+            if _cm_negated(low, m.start(), 22) or re.search(r"\b(off|disabled)\b|:\s*no\b", rest[:40]):
+                verdicts.append(False)
+            else:
+                verdicts.append(True)
+        if verdicts:
+            out["subtitles_on"] = any(verdicts) and not (verdicts[0] is False and not any(verdicts[1:]))
+            out["found"].append("subtitles")
+        # ---------- length ----------
+        unit = r"(seconds?|secs?|s|minutes?|mins?)\b"
+        rng = None
+        for m in re.finditer(rf"(\d+(?:\.\d+)?)\s*(?:-|–|—|to|and)\s*(\d+(?:\.\d+)?)\s*{unit}", low):
+            if re.search(r"\b(first|opening|initial|hook)\b[^.\n]{0,12}$", low[max(0, m.start() - 18):m.start()]):
+                continue
+            rng = m
+            break
+        if rng:
+            a, b = _cm_secs(rng.group(1), rng.group(3)), _cm_secs(rng.group(2), rng.group(3))
+            out["min_len"], out["max_len"] = min(a, b), max(a, b)
+        else:
+            try:
+                cr = parse_campaign_rules(t)
+                out["min_len"] = float(cr.get("cr_min_s") or 0) or None
+                out["max_len"] = float(cr.get("cr_max_s") or 0) or None
+            except Exception:
+                pass
+        if out["min_len"] or out["max_len"]:
+            out["found"].append("clip length")
+        # ---------- hook ----------
+        m = re.search(r"(?:first|opening|initial)\s+(\d+(?:\.\d+)?)(?:\s*(?:-|–|to)\s*(\d+(?:\.\d+)?))?\s*(?:seconds?|secs?|s)\b", low) \
+            or re.search(r"hook[^.\n]{0,40}?(\d+(?:\.\d+)?)(?:\s*(?:-|–|to)\s*(\d+(?:\.\d+)?))?\s*(?:seconds?|secs?)\b", low)
+        if m:
+            out["hook_seconds"] = float(m.group(2) or m.group(1))
+            out["found"].append("hook length")
+        if re.search(r"peak moment|start(?:s)?\s+immediately|no slow intros?|biggest moment|hook", low):
+            out["hook_priority"] = True
+            out["found"].append("hook priority")
+        # ---------- mandatory tags (only from lines that talk about tags / captions / payout) ----------
+        tags: list[str] = []
+        for line in re.split(r"\n+", t):
+            if not _CM_TAG_LINE.search(line):
+                continue
+            for h in _CM_HANDLE.findall(line):
+                h = h.rstrip(".")
+                if h.lower() not in [x.lower() for x in tags]:
+                    tags.append(h)
+            for u in _CM_URL.findall(line):
+                u = u.rstrip(".,;)")
+                if not any(u.lower() == x.lower() or u.lower() in x.lower() for x in tags):
+                    tags.append(u)
+            for h in _CM_HASH.findall(line):
+                if h.lower() not in [x.lower() for x in tags]:
+                    tags.append(h)
+        out["mandatory_tags"] = tags[:10]
+        if tags:
+            out["found"].append("mandatory tags")
+        # ---------- disclosure ----------
+        disc = ""
+        for line in re.split(r"\n+", t):
+            if not re.search(r"caption|post|disclos|mention|state that|must say|sponsor|paid", line, re.I):
+                continue
+            m = re.search(r"mention\s+(.+?)\s+and\s+(?:explicitly\s+|clearly\s+)?(?:state|say|note|disclose|make\s+clear|tell)\s+that\s+(?:he|she|they|it|the\s+creator)\s+(.+?)(?:[.;]|$)", line, re.I)
+            if m:
+                name, rest = m.group(1).strip(" ,"), m.group(2).strip(" ,")
+                disc = f"{name} {rest}."
+                break
+            m = re.search(r"(?:state|say|disclose|note)\s+that\s+(.+?)(?:[.;]|$)", line, re.I)
+            if m:
+                s = m.group(1).strip(" ,")
+                disc = s[0].upper() + s[1:] + "."
+                break
+            m = re.search(r"disclos\w*\s*[:\-]\s*(.+?)(?:\n|$)", line, re.I)
+            if m:
+                disc = m.group(1).strip()
+                break
+            m = re.search(r"mention\s+(.+?)(?:[.;]|$)", line, re.I)
+            if m and "@" not in m.group(1):
+                disc = f"Featuring {m.group(1).strip(' ,')}."
+                break
+        out["disclosure_text"] = disc
+        if disc:
+            out["found"].append("disclosure")
+    except Exception as exc:         # the parser must never crash the app
+        out["warnings"].append(f"Parser hit a problem and stopped early: {str(exc)[:120]}")
+    return out
+
+
+def llm_parse_rules(text: str) -> dict | None:
+    """Optional: ask OpenAI to read the prompt. Returns None on any problem (offline, no key, bad JSON)."""
+    try:
+        client = get_openai_client()
+        if client is None:
+            return None
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini", temperature=0, response_format={"type": "json_object"}, timeout=40,
+            messages=[
+                {"role": "system", "content": "Extract video-editing campaign rules. Reply with JSON using exactly these keys: "
+                 "frame_fit (one of: smart_crop, blurred_background, letterbox, null), block_blur (bool), block_letterbox (bool), "
+                 "auto_clean_black_bars (bool or null), subtitles_on (bool or null), min_len (seconds or null), max_len (seconds or null), "
+                 "hook_seconds (number or null), mandatory_tags (list of @handles, URLs or #hashtags that MUST appear in the post caption), "
+                 "disclosure_text (one short sentence the caption must contain, or empty). Do not invent anything that is not in the text."},
+                {"role": "user", "content": str(text)[:6000]}])
+        d = json.loads(resp.choices[0].message.content)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _cm_num(v, lo: float, hi: float):
+    try:
+        f = float(v)
+        return max(lo, min(hi, f)) if f > 0 else None
+    except Exception:
+        return None
+
+
+def merge_llm_into_rules(rules: dict, llm: dict | None) -> dict:
+    """LLM only fills what the regex reader did not find. The regex result always wins."""
+    if not llm:
+        return rules
+    r = dict(rules)
+    r["found"] = list(rules["found"])
+    fit = {"smart_crop": SMART_CROP, "blurred_background": AMBIENT_FIT, "letterbox": "Letterbox Fit"}.get(str(llm.get("frame_fit") or ""))
+    if r["frame_fit"] is None and fit:
+        r["frame_fit"] = fit
+        r["found"].append("frame fit (AI)")
+    r["block_blur"] = bool(r["block_blur"] or llm.get("block_blur"))
+    r["block_letterbox"] = bool(r["block_letterbox"] or llm.get("block_letterbox"))
+    if r["block_blur"] or r["block_letterbox"]:
+        r["frame_fit"] = SMART_CROP
+    for k in ("auto_clean_black_bars", "subtitles_on"):
+        if r[k] is None and isinstance(llm.get(k), bool):
+            r[k] = llm[k]
+            r["found"].append(k.replace("_", " ") + " (AI)")
+    for k in ("min_len", "max_len"):
+        if r[k] is None and _cm_num(llm.get(k), 1, 900):
+            r[k] = _cm_num(llm.get(k), 1, 900)
+    if r["hook_seconds"] is None and _cm_num(llm.get("hook_seconds"), 0.5, 15):
+        r["hook_seconds"] = _cm_num(llm.get("hook_seconds"), 0.5, 15)
+    if not r["mandatory_tags"] and isinstance(llm.get("mandatory_tags"), list):
+        r["mandatory_tags"] = [str(x).strip() for x in llm["mandatory_tags"] if str(x).strip()][:10]
+    if not r["disclosure_text"] and isinstance(llm.get("disclosure_text"), str):
+        r["disclosure_text"] = llm["disclosure_text"].strip()[:300]
+    return r
+
+
+# ----------------------------- state <-> rules -----------------------------
+def _cm_fill_state_from_rules(rules: dict) -> list[str]:
+    """Write parsed rules into the cm_* settings. Returns plain-words lines describing what changed."""
+    ss = st.session_state
+    lines = []
+    ss["cm_block_blur"] = bool(rules.get("block_blur"))
+    ss["cm_block_letterbox"] = bool(rules.get("block_letterbox"))
+    if rules.get("frame_fit"):
+        ss["cm_frame_fit"] = rules["frame_fit"]
+        lines.append(f"Frame fit → {rules['frame_fit']}" + (" (blurred background and letterbox switched off)" if rules.get("block_blur") or rules.get("block_letterbox") else ""))
+    if rules.get("auto_clean_black_bars") is not None:
+        ss["cm_auto_clean"] = bool(rules["auto_clean_black_bars"])
+        lines.append("Auto-clean black bars → " + ("ON" if ss["cm_auto_clean"] else "OFF"))
+    if rules.get("subtitles_on") is not None:
+        ss["cm_subs_on"] = bool(rules["subtitles_on"])
+        lines.append("Burned-in subtitles → " + ("ON" if ss["cm_subs_on"] else "OFF"))
+    if rules.get("min_len"):
+        ss["cm_min_len"] = float(rules["min_len"])
+    if rules.get("max_len"):
+        ss["cm_max_len"] = float(rules["max_len"])
+    if rules.get("min_len") or rules.get("max_len"):
+        lines.append(f"Clip length → {ss['cm_min_len']:.0f}–{ss['cm_max_len']:.0f} s")
+    if rules.get("hook_seconds"):
+        ss["cm_hook_seconds"] = float(rules["hook_seconds"])
+        lines.append(f"Opening hook → first {ss['cm_hook_seconds']:g} s")
+    if rules.get("hook_priority") is not None:
+        ss["cm_hook_peak"] = bool(rules["hook_priority"])
+    if rules.get("mandatory_tags"):
+        ss["cm_tags"] = " ".join(rules["mandatory_tags"])
+        lines.append("Mandatory tags → " + ss["cm_tags"])
+    if rules.get("disclosure_text"):
+        ss["cm_disclosure"] = rules["disclosure_text"]
+        lines.append("Disclosure → " + rules["disclosure_text"])
+    if ss["cm_min_len"] > ss["cm_max_len"]:
+        ss["cm_min_len"], ss["cm_max_len"] = ss["cm_max_len"], ss["cm_min_len"]
+    return lines
+
+
+def cm_effective_fit() -> str:
+    """The frame fit that will really be used: never a blurred / letterboxed fit when the rules forbid it."""
+    ss = st.session_state
+    fit = ss.get("cm_frame_fit")
+    if not fit or fit == CM_KEEP or fit not in FIT_MODES:
+        fit = ss.get("vertical_fit_mode") or SMART_CROP
+    if fit not in FIT_MODES:
+        fit = SMART_CROP
+    if ss.get("cm_block_blur") and fit in (AMBIENT_FIT, "Fit All (Pure Full Frame)"):
+        fit = SMART_CROP
+    if ss.get("cm_block_letterbox") and fit in ("Letterbox Fit", "Fit All (Pure Full Frame)", AMBIENT_FIT):
+        fit = SMART_CROP
+    return fit
+
+
+def cm_apply_to_app_settings() -> list[str]:
+    """Push the reviewed settings into the real app settings (frame fit, bar cleanup, subtitles, length)."""
+    ss = st.session_state
+    notes = []
+    fit = cm_effective_fit()
+    ss["vertical_fit_mode"] = fit
+    if ss.get("cm_block_blur") or ss.get("cm_block_letterbox"):
+        ss["reframe_auto_fallback"] = False          # smart crop must never switch itself to a blurred background
+        notes.append("Smart Crop will not fall back to a blurred background.")
+    ss["auto_clean_bars"] = bool(ss.get("cm_auto_clean", True))
+    ss["opt_subs_on"] = bool(ss.get("cm_subs_on"))
+    lo, hi = float(ss.get("cm_min_len") or 0), float(ss.get("cm_max_len") or 0)
+    ss["cr_min_s"], ss["cr_max_s"] = lo, hi
+    ss["cr_active"] = bool(lo or hi or ss.get("cr_active"))
+    try:
+        notes += cr_apply_effects()
+    except Exception:
+        pass
+    return notes
+
+
+def _cm_cb_parse() -> None:
+    ss = st.session_state
+    text = str(ss.get("cm_w_prompt", ss.get("cm_prompt")) or "")
+    ss["cm_prompt"] = text
+    ss["cm_msgs"] = []
+    if not text.strip():
+        ss["cm_msgs"] = [("warning", "Paste a campaign prompt first, then press Parse.")]
+        ss["cm_parsed"] = False
+        return
+    rules = parse_prompt_rules(text)
+    used_llm = False
+    if ss.get("cm_w_llm", ss.get("cm_use_llm")):
+        llm = llm_parse_rules(text)
+        if llm is None:
+            ss["cm_msgs"].append(("info", "AI double-check was not available (offline or no OPENAI_API_KEY). The built-in reader was used."))
+        else:
+            rules = merge_llm_into_rules(rules, llm)
+            used_llm = True
+    for w in rules.get("warnings", []):
+        ss["cm_msgs"].append(("warning", w))
+    lines = _cm_fill_state_from_rules(rules)
+    ss["cm_found"] = list(rules.get("found", []))
+    ss["cm_parsed"] = bool(rules.get("found"))
+    for k in ("cm_w_fit", "cm_w_clean", "cm_w_subs", "cm_w_min", "cm_w_max", "cm_w_hs", "cm_w_peak", "cm_w_tags", "cm_w_disc"):
+        ss.pop(k, None)
+    if not rules.get("found"):
+        ss["cm_msgs"].append(("warning", "I could not find any rules in that text. Set them by hand below, or add clearer lines such as "
+                                         "'Total length: 15-60 seconds' or 'Subtitles: ON'."))
+        return
+    notes = cm_apply_to_app_settings()
+    ss["cm_msgs"].append(("success", ("AI-assisted " if used_llm else "") + "rules read and applied. Review them below, then press Generate."))
+    for ln in lines + notes:
+        ss["cm_msgs"].append(("caption", ln))
+    if not rules.get("mandatory_tags"):
+        ss["cm_msgs"].append(("warning", "No mandatory @handle / link / hashtag was found. If the campaign requires one, type it in the Tags box."))
+    if not rules.get("disclosure_text"):
+        ss["cm_msgs"].append(("info", "No required disclosure sentence was found. Add one below if the campaign needs it."))
+    try:
+        save_workspace_state(checkpoint_label="campaign_prompt")
+    except Exception:
+        pass
+
+
+def _cm_cb_example() -> None:
+    st.session_state["cm_prompt"] = CM_EXAMPLE_PROMPT
+    st.session_state["cm_w_prompt"] = CM_EXAMPLE_PROMPT
+
+
+def _cm_cb_clear() -> None:
+    ss = st.session_state
+    for k, v in CM_DEFAULTS.items():
+        if k == "cm_results":
+            continue
+        ss[k] = list(v) if isinstance(v, list) else v
+    for k in [k for k in list(ss) if str(k).startswith("cm_w_")]:
+        ss.pop(k, None)
+    ss["cm_msgs"] = [("info", "Prompt and parsed rules cleared. Your finished clips are untouched.")]
+
+
+def _cm_cb_field(canon: str, wkey: str) -> None:
+    st.session_state[canon] = st.session_state.get(wkey)
+
+
+CM_EXAMPLE_PROMPT = (
+    "Act as an expert short-form video editor and create a high-retention vertical clip using ONLY the source video I provide. "
+    "Follow every single rule below with zero skips:\n\n"
+    "1. Source Verification\n"
+    "- Use ONLY live blackjack VODs/streams from Drew Deals (YouTube: @drewdeals, Kick: neetclub/videos, or Twitch).\n"
+    "- Original edit only — do not copy or re-upload existing clips from other creators.\n\n"
+    "2. Framing & ClipStream Studio Settings\n"
+    "- Aspect Ratio: Full-screen 9:16 vertical ONLY.\n"
+    "- Frame Fit: Use Smart Crop (keep the subject/action centered).\n"
+    "- STRICTLY NO letterbox black bars and NO blurred-background / fit-to-frame padding.\n"
+    "- Auto-clean black bars: ON.\n\n"
+    "3. Structure, Hook & Length\n"
+    "- Total Length: Between 15 and 60 seconds.\n"
+    "- Opening Hook (First 2 Seconds): Start immediately on the peak moment—a big hand, intense reaction, or funny chat moment. No slow intros.\n"
+    "- Subtitles / On-Screen Captions: ON. Generate clean, accurate, easy-to-read burned-in English captions synced to the audio.\n\n"
+    "4. Post Metadata & Mandatory Disclosures\n"
+    "- Post Caption: Mention Drew Deals and explicitly state that he streams live on Kick, Twitch, and YouTube.\n"
+    "- Mandatory Tag: Include @drewdeals (for YouTube) or twitch.tv/neet_club (for Twitch) so the post qualifies for payout."
+)
+
+
+# ----------------------------- generation -----------------------------
+def cm_split_tags(text: str) -> list[str]:
+    out = []
+    for w in re.split(r"[\s,;]+", str(text or "")):
+        w = w.strip()
+        if w and w.lower() not in [x.lower() for x in out]:
+            out.append(w)
+    return out
+
+
+def cm_compose_caption(disclosure: str, tags: list[str], hook_text: str = "") -> str:
+    parts = []
+    if str(hook_text or "").strip():
+        parts.append(str(hook_text).strip())
+    if str(disclosure or "").strip():
+        parts.append(str(disclosure).strip())
+    if tags:
+        parts.append(" ".join(tags))
+    extra = [h for h in (cr_tag_list() if cr_on() else []) if h.lower() not in [t.lower() for t in tags]]
+    if extra:
+        parts.append(" ".join(extra))
+    return "\n\n".join(parts).strip()
+
+
+def cm_clamp_lengths(min_len: float, max_len: float, durations: list[float]) -> tuple[float, float, float, list[str]]:
+    """Make the length rule fit the real footage. Returns (lo, hi, target, notes). Raises ValueError if the source is too short."""
+    notes = []
+    dmax = max([float(d) for d in durations if d] or [0.0])
+    if dmax < MIN_CLIP_SECONDS:
+        raise ValueError(f"The source video is only {dmax:.1f}s long, shorter than the {MIN_CLIP_SECONDS:.0f}s minimum a clip needs.")
+    lo, hi = float(min_len or 0.0), float(max_len or 0.0)
+    if hi <= 0:
+        hi = min(60.0, dmax)
+    if lo > hi > 0:
+        lo, hi = hi, lo
+    if hi > dmax:
+        notes.append(f"Your video is only {dmax:.0f}s, so the longest clip was lowered from {hi:.0f}s to {dmax:.0f}s.")
+        hi = dmax
+    if lo > hi:
+        notes.append(f"Minimum length {lo:.0f}s is longer than the video, so it was lowered to {hi:.0f}s.")
+        lo = hi
+    lo = max(MIN_CLIP_SECONDS, lo)
+    hi = max(lo, hi)
+    target = min(hi, max(lo, round((lo + hi) / 2.0)))
+    return lo, hi, float(target), notes
+
+
+def cm_anchor_on_peak(moment: dict, hook_s: float, src_dur: float, src_path: str) -> tuple[dict, str]:
+    """Slide the clip so its first seconds sit on the loudest stretch (the 'peak moment') of the candidate window."""
+    try:
+        import numpy as np
+        s, e = float(moment["start"]), float(moment["end"])
+        length = e - s
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{s:.2f}", "-t", f"{min(length, 180.0):.2f}", "-i", str(src_path),
+                            "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True, timeout=120)
+        if r.returncode != 0 or not r.stdout:
+            return moment, "no audio to find a peak in"
+        x = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        db = _frame_db(x, 8000)
+        if len(db) < 20:
+            return moment, "clip too quiet to find a peak"
+        w = max(2, int(hook_s / 0.05))
+        c = np.convolve(db, np.ones(w) / w, mode="valid")
+        peak_t = float(np.argmax(c)) * 0.05
+        if float(c.max()) < -45:
+            return moment, "audio too quiet to find a peak"
+        new_s = max(0.0, min(s + max(0.0, peak_t - 0.4), src_dur - length - 0.05))
+        if new_s <= s + 0.3:
+            return moment, "peak already at the start"
+        nm = dict(moment)
+        nm["start"], nm["end"] = round(new_s, 2), round(new_s + length, 2)
+        return nm, f"opening moved to the loudest moment ({new_s - s:+.1f}s)"
+    except Exception as exc:
+        return moment, f"peak search skipped ({str(exc)[:60]})"
+
+
+def cm_fit_length(moment: dict, lo: float, hi: float, target: float, src_dur: float) -> dict:
+    """Stretch or trim one window so its length obeys the length rule (never past the ends of the source)."""
+    s, e = float(moment["start"]), float(moment["end"])
+    ln = e - s
+    if lo - 0.3 <= ln <= hi + 0.3:
+        return moment
+    want = min(hi, src_dur) if ln > hi else min(max(target, lo), src_dur)
+    if ln > hi:
+        e = s + want
+    else:
+        e = min(src_dur, s + want)
+        s = max(0.0, e - want)
+    nm = dict(moment)
+    nm["start"], nm["end"] = round(s, 2), round(e, 2)
+    return nm
+
+
+def cm_generate() -> tuple[list[dict], list[str], list[str]]:
+    """Make the clip(s). Returns (results, warnings, errors). Never raises."""
+    ss = st.session_state
+    warns: list[str] = []
+    errs: list[str] = []
+    results: list[dict] = []
+    try:
+        if not ffmpeg_ready():
+            return [], warns, ["FFmpeg is not available on this server, so no video can be made."]
+        slots = [s for s in (ss.get("source_videos") or []) if s.get("path") and Path(s["path"]).exists()]
+        if not slots:
+            return [], warns, ["Load a video first (upload or Drive link above)."]
+        if not ss.get("cm_parsed"):
+            warns.append("No prompt rules were parsed, so the settings below are used exactly as they are.")
+        cm_apply_to_app_settings()
+        fit = cm_effective_fit()
+        if ss.get("cm_frame_fit") in (AMBIENT_FIT, "Letterbox Fit", "Fit All (Pure Full Frame)") and fit != ss.get("cm_frame_fit"):
+            warns.append("Your rules forbid blurred / letterbox framing, so Smart Crop was used instead.")
+        durs = [float((s.get("info") or {}).get("duration") or 0) for s in slots]
+        try:
+            lo, hi, target, notes = cm_clamp_lengths(ss.get("cm_min_len"), ss.get("cm_max_len"), durs)
+        except ValueError as exc:
+            return [], warns, [str(exc)]
+        warns += notes
+        count = max(1, min(3, int(ss.get("cm_count") or 1)))
+        tags = cm_split_tags(ss.get("cm_tags"))
+        disclosure = str(ss.get("cm_disclosure") or "").strip()
+        hook_text = normalize_english_subtitle_text(str(ss.get("cm_hook_text") or ""))[:64]
+        hook_s = max(0.5, min(15.0, float(ss.get("cm_hook_seconds") or 2.0)))
+        want_subs = bool(ss.get("cm_subs_on"))
+        # transcripts for subtitles
+        if want_subs:
+            need = [s for s in slots if not s.get("transcript") and not s.get("full_srt_cues") and (s.get("info") or {}).get("has_audio", True)]
+            if need:
+                try:
+                    client = get_openai_client()
+                except Exception:
+                    client = None
+                if client is None:
+                    warns.append("Subtitles need a transcript: add OPENAI_API_KEY, or upload an .srt on the Auto-Clipper page. "
+                                 "The clip is made without subtitles for now.")
+                else:
+                    ensure_transcripts()
+                    slots = [s for s in (ss.get("source_videos") or []) if s.get("path") and Path(s["path"]).exists()]
+        keys = ("auto_clip_seconds", "auto_clip_count", "moments_per_clip")
+        before = {k: ss.get(k) for k in keys}
+        ss["auto_clip_seconds"], ss["auto_clip_count"], ss["moments_per_clip"] = float(target), int(count), 1
+        try:
+            cands = refresh_auto_candidates("pick_new")
+        finally:
+            for k, v in before.items():
+                ss[k] = v
+        if not cands:
+            return [], warns, ["No unused footage is left for a clip. Load another video, or use Re-clip fresh on the Auto-Clipper page."]
+        if len(cands) < count:
+            warns.append(f"Only enough unused footage for {len(cands)} of {count} clip(s). Nothing was repeated.")
+        ws_dir = workspace_dir(ss.get("workspace_key", "default"))
+        infos = {s.get("path"): (s.get("info") or {}) for s in slots}
+        bar = st.progress(0.0, text="Making your clip...")
+        for n, cand in enumerate(cands[:count]):
+            moments = [dict(m) for m in (cand.get("moments") or [])]
+            if not moments:
+                continue
+            number = len(ss.get("clips") or []) + 1
+            source = moments[0]["source"]
+            info = infos.get(source) or probe_video(source)
+            src_dur = float(info.get("duration") or 0.0)
+            peak_note = ""
+            if len(moments) == 1:
+                fitted = cm_fit_length(moments[0], lo, hi, target, src_dur)
+                if fitted is not moments[0]:
+                    g0 = verify_before_render([fitted], float(fitted["end"]) - float(fitted["start"]))
+                    if g0.get("moments") and not g0.get("issues"):
+                        moments = [g0["moments"][0]]
+                    else:
+                        warns.append(f"Clip {number}: the footage needed to reach {lo:.0f}s is already used by another clip, so it is shorter than your rule.")
+            if ss.get("cm_hook_peak", True) and len(moments) == 1 and info.get("has_audio", True):
+                nm, peak_note = cm_anchor_on_peak(moments[0], hook_s, src_dur, source)
+                if nm is not moments[0]:
+                    g = verify_before_render([nm], float(nm["end"]) - float(nm["start"]))
+                    if g.get("moments") and not g.get("issues"):
+                        moments = [g["moments"][0]]
+                    else:
+                        peak_note += " (not used: that footage is already taken)"
+            seconds_planned = sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments)
+            gate = verify_before_render(moments, seconds_planned)
+            if not gate["moments"]:
+                errs.append(f"Clip {number}: skipped, no unused footage left for it.")
+                continue
+            if gate["issues"]:
+                moments = gate["moments"]
+                seconds_planned = sum(max(0.1, float(m["end"]) - float(m["start"])) for m in moments)
+            seconds_planned = min(seconds_planned, hi)
+            cues = []
+            if want_subs:
+                slot = next((s for s in slots if s.get("path") == source), {})
+                try:
+                    if slot.get("full_srt_cues"):
+                        cues = srt_cues_for_stitched_clip(slot["full_srt_cues"], moments, 26, active_path=source)
+                    elif slot.get("transcript"):
+                        cues = build_stitched_caption_cues(transcript=slot["transcript"], moments=moments, max_chars=26,
+                                                           fallback_text="", clip_duration=seconds_planned,
+                                                           transcripts={source: slot["transcript"]})
+                except Exception as exc:
+                    warns.append(f"Subtitles could not be built: {str(exc)[:100]}")
+                if not cues:
+                    warns.append(f"Clip {number}: no speech was found for subtitles, so none were burned in.")
+            stem = f"campaign_clip{number}_{uuid.uuid4().hex[:6]}"
+            out, clean, srt = ws_dir / f"{stem}.mp4", ws_dir / f"{stem}_clean.mp4", ws_dir / f"{stem}.srt"
+            wm_mode = ss.get("logo_watermark_mode", "Standard Corner (Subtle)")
+            try:
+                ensure_space(300)
+                bar.progress(min(0.95, (n + 0.3) / max(1, count)), text=f"Rendering clip {n + 1} of {min(count, len(cands))}...")
+                render_stitched_clip(
+                    source=source, output=str(out), clean_output_path=str(clean), moments=moments,
+                    aspect="9:16 Vertical", resolution=str(ss.get("cm_resolution") or "720p HD"), crf=22, logo=ss.get("logo_path"),
+                    cues=cues or None, hook_banner_text=hook_text, hook_banner_duration=hook_s,
+                    src_w=int(info.get("width") or 1280), src_h=int(info.get("height") or 720),
+                    caption_font_size=int(ss.get("onscreen_caption_size", 32)), encode_preset="veryfast",
+                    srt_output_path=str(srt) if cues else None, fit_mode=fit, mute_original=bool(ss.get("mute_original_audio", False)),
+                    subtitle_accent_colour=ss.get("subtitle_accent_colour", "Creator Yellow"), logo_watermark_mode=wm_mode,
+                )
+                if not out.exists() or out.stat().st_size == 0:
+                    raise RuntimeError("FFmpeg finished but the video file was not created.")
+                final_info = probe_video(str(out))
+                dur = float(final_info.get("duration") or 0.0)
+                caption = cm_compose_caption(disclosure, tags, hook_text)
+                checks = [("ok" if lo - 0.6 <= dur <= hi + 0.6 else "warn",
+                           f"Length {dur:.1f}s (rule {lo:.0f}–{hi:.0f}s)"),
+                          ("ok" if int(final_info.get("height") or 0) > int(final_info.get("width") or 0) else "warn", "Vertical 9:16 frame"),
+                          ("ok" if cues else ("info" if not want_subs else "warn"),
+                           "Subtitles burned in" if cues else ("Subtitles not requested" if not want_subs else "Subtitles NOT added (no transcript / speech)")),
+                          ("ok" if auto_clean_enabled() else "info", "Black-bar auto-clean " + ("ON" if auto_clean_enabled() else "OFF"))]
+                for tg in tags:
+                    checks.append(("ok" if tg.lower() in caption.lower() else "warn", f"Caption contains {tg}"))
+                if disclosure:
+                    checks.append(("ok" if disclosure.lower() in caption.lower() else "warn", "Caption contains the required disclosure"))
+                start = float(moments[0]["start"])
+                meta = {**cand, "mode": "Prompt Campaign", "moments": moments, "start": start, "end": round(start + dur, 1),
+                        "aspect": "9:16 Vertical", "fit_mode": fit, "logo_watermark_mode": wm_mode, "hook": hook_text,
+                        "hook_enabled": bool(hook_text), "subtitles_burned_en": bool(cues),
+                        "logo_burned": bool(ss.get("logo_path") and Path(ss["logo_path"]).exists()), "peak_note": peak_note,
+                        "campaign": {"min_len": lo, "max_len": hi, "tags": tags, "disclosure": disclosure}}
+                pack = empty_copy_pack()
+                rec = {"name": f"Campaign clip {number} (9:16)", "path": str(out), "clean_path": str(clean),
+                       "srt_path": str(srt) if cues and srt.exists() else None, "start": start, "end": meta["end"],
+                       "aspect": "9:16 Vertical", "resolution": str(ss.get("cm_resolution") or "720p HD"), "meta": meta,
+                       "caption_style": pack["caption_style"], "youtube": caption, "instagram": caption, "facebook": caption,
+                       "caption": caption, "description": caption}
+                try:
+                    rec, _ = maybe_apply_music(rec)
+                    rec.setdefault("meta", {}).update(snapshot_preset_meta())
+                except Exception:
+                    pass
+                ss["clips"] = list(ss.get("clips") or []) + [rec]
+                ledger_record(moments)
+                results.append({"path": rec["path"], "caption": caption, "checks": checks, "peak": peak_note, "srt": rec.get("srt_path"),
+                                "name": rec["name"]})
+            except Exception as exc:
+                out.unlink(missing_ok=True)
+                clean.unlink(missing_ok=True)
+                errs.append(f"Clip {number} could not be made: {str(exc)[-500:]}")
+            bar.progress(min(1.0, (n + 1) / max(1, min(count, len(cands)))), text=f"Finished {n + 1}")
+        ss.pop("_clean_notes", None)
+        ss["auto_candidates"] = []
+        try:
+            sync_legacy_keys_to_active_video()
+        except Exception:
+            pass
+        if results:
+            try:
+                save_workspace_state(checkpoint_label="campaign_prompt_rendered")
+            except Exception:
+                pass
+    except Exception as exc:
+        errs.append(f"Something went wrong while making the clip: {str(exc)[-400:]}")
+    return results, warns, errs
+
+
+# ----------------------------- page -----------------------------
+def _cm_sync(wkey: str, canon: str) -> None:
+    st.session_state[wkey] = st.session_state.get(canon, CM_DEFAULTS.get(canon))
+
+
+def render_prompt_campaign() -> None:
+    ss = st.session_state
+    st.subheader("🎯 Prompt Campaign")
+    st.caption("Paste the whole campaign brief, load a video, press **Parse Rules & Auto-Configure**, check the settings, then **Generate**.")
+    for level, msg in ss.pop("cm_msgs", []) or []:
+        getattr(st, level if level in ("success", "info", "warning", "error", "caption") else "info")(msg)
+
+    # ---------- 1 · prompt + video ----------
+    st.markdown("**1 · Campaign prompt + video**")
+    _cm_sync("cm_w_prompt", "cm_prompt")
+    st.text_area("Campaign prompt / rules (paste anything)", key="cm_w_prompt", height=230, on_change=_cm_cb_field, args=("cm_prompt", "cm_w_prompt"),
+                 placeholder="Paste the campaign rules here: framing, length, hook, subtitles, tags, disclosures...")
+    loaded = [s for s in (ss.get("source_videos") or []) if s.get("path")]
+    if loaded:
+        st.caption("Loaded: " + ", ".join(f"{s.get('name')} ({float((s.get('info') or {}).get('duration') or 0):.0f}s)" for s in loaded))
+    if len(loaded) < MAX_SOURCE_VIDEOS:
+        up = st.file_uploader("Upload a local video (.mp4, .mov, .mkv)", type=["mp4", "mov", "mkv"], key=f"cm_video_up_{ss.get('_cm_up_n', 0)}")
+        if up is not None:
+            if getattr(up, "size", 0) > MAX_UPLOAD_MB * 1048576:
+                st.error(f"That file is over the {MAX_UPLOAD_MB} MB limit.")
+            else:
+                try:
+                    with st.spinner("Saving and checking your video..."):
+                        p = save_upload(up)
+                        info = probe_video(str(p))
+                        if float(info.get("duration") or 0) <= 0 or int(info.get("width") or 0) <= 0:
+                            Path(p).unlink(missing_ok=True)
+                            raise RuntimeError("That file could not be read as a video.")
+                        add_source_video_slot(up.name, p)
+                    ss["_cm_up_n"] = ss.get("_cm_up_n", 0) + 1
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Video error: {exc}")
+    else:
+        st.info(f"All {MAX_SOURCE_VIDEOS} video slots are full. Remove one on the Auto-Clipper page to add another.")
+    with st.expander("…or load from a Google Drive link"):
+        try:
+            render_drive_import()
+        except Exception as exc:
+            st.error(f"Drive import is unavailable: {exc}")
+    try:
+        has_llm = get_openai_client() is not None
+    except Exception:
+        has_llm = False
+    _cm_sync("cm_w_llm", "cm_use_llm")
+    st.checkbox("Also let AI double-check the prompt (optional, needs OPENAI_API_KEY; falls back safely)", key="cm_w_llm",
+                on_change=_cm_cb_field, args=("cm_use_llm", "cm_w_llm"), disabled=not has_llm)
+    b1, b2, b3 = st.columns([1.6, 1, 1])
+    b1.button("🔎 Parse Rules & Auto-Configure", type="primary", key="cm_parse_btn", on_click=_cm_cb_parse, width="stretch")
+    b2.button("Use the example prompt", key="cm_example_btn", on_click=_cm_cb_example, width="stretch")
+    b3.button("🧹 Clear", key="cm_clear_btn", on_click=_cm_cb_clear, width="stretch")
+
+    # ---------- 2 · review ----------
+    st.markdown("**2 · Review the settings** (change anything before you generate)")
+    if ss.get("cm_found"):
+        st.caption("Read from your prompt: " + ", ".join(ss["cm_found"]))
+    fit_options = [CM_KEEP] + [f for f in FIT_MODES if not ((ss.get("cm_block_blur") or ss.get("cm_block_letterbox")) and f in (AMBIENT_FIT, "Letterbox Fit", "Fit All (Pure Full Frame)"))]
+    if ss.get("cm_frame_fit") not in fit_options:
+        ss["cm_frame_fit"] = SMART_CROP if SMART_CROP in fit_options else CM_KEEP
+    _cm_sync("cm_w_fit", "cm_frame_fit")
+    c1, c2 = st.columns(2)
+    c1.selectbox("9:16 frame fit", fit_options, key="cm_w_fit", on_change=_cm_cb_field, args=("cm_frame_fit", "cm_w_fit"))
+    if ss.get("cm_block_blur") or ss.get("cm_block_letterbox"):
+        c1.caption("Blurred background and letterbox are switched off by your rules.")
+    _cm_sync("cm_w_clean", "cm_auto_clean")
+    c2.checkbox("🧼 Auto-clean black bars", key="cm_w_clean", on_change=_cm_cb_field, args=("cm_auto_clean", "cm_w_clean"))
+    _cm_sync("cm_w_subs", "cm_subs_on")
+    c2.checkbox("💬 Burn in subtitles", key="cm_w_subs", on_change=_cm_cb_field, args=("cm_subs_on", "cm_w_subs"))
+    d1, d2, d3 = st.columns(3)
+    _cm_sync("cm_w_min", "cm_min_len")
+    _cm_sync("cm_w_max", "cm_max_len")
+    _cm_sync("cm_w_hs", "cm_hook_seconds")
+    d1.number_input("Shortest clip (s)", 0.0, 900.0, step=1.0, key="cm_w_min", on_change=_cm_cb_field, args=("cm_min_len", "cm_w_min"))
+    d2.number_input("Longest clip (s)", 0.0, 900.0, step=1.0, key="cm_w_max", on_change=_cm_cb_field, args=("cm_max_len", "cm_w_max"))
+    d3.number_input("Opening hook (first N seconds)", 0.5, 15.0, step=0.5, key="cm_w_hs", on_change=_cm_cb_field, args=("cm_hook_seconds", "cm_w_hs"))
+    _cm_sync("cm_w_peak", "cm_hook_peak")
+    st.checkbox("Start the clip on the peak moment (loudest stretch), no slow intro", key="cm_w_peak", on_change=_cm_cb_field, args=("cm_hook_peak", "cm_w_peak"))
+    _cm_sync("cm_w_tags", "cm_tags")
+    _cm_sync("cm_w_disc", "cm_disclosure")
+    st.text_input("Mandatory tags / handles / links for the caption (space separated)", key="cm_w_tags", on_change=_cm_cb_field, args=("cm_tags", "cm_w_tags"))
+    st.text_area("Required disclosure sentence", key="cm_w_disc", height=70, on_change=_cm_cb_field, args=("cm_disclosure", "cm_w_disc"))
+    e1, e2, e3 = st.columns([2, 1, 1])
+    _cm_sync("cm_w_hook", "cm_hook_text")
+    e1.text_input("Hook banner text (optional, blank = none)", key="cm_w_hook", max_chars=64, on_change=_cm_cb_field, args=("cm_hook_text", "cm_w_hook"))
+    _cm_sync("cm_w_cnt", "cm_count")
+    e2.number_input("How many clips", 1, 3, step=1, key="cm_w_cnt", on_change=_cm_cb_field, args=("cm_count", "cm_w_cnt"))
+    res_opts = ["720p HD", "1080p Full HD"]
+    if ss.get("cm_resolution") not in res_opts:
+        ss["cm_resolution"] = "720p HD"
+    _cm_sync("cm_w_res", "cm_resolution")
+    e3.selectbox("Quality", res_opts, key="cm_w_res", on_change=_cm_cb_field, args=("cm_resolution", "cm_w_res"))
+    if not str(ss.get("cm_prompt") or "").strip():
+        st.warning("The prompt box is empty. You can still generate using the settings above.")
+    if loaded:
+        mx = max(float((s.get("info") or {}).get("duration") or 0) for s in loaded)
+        if mx and float(ss.get("cm_max_len") or 0) > mx:
+            st.warning(f"Your video is only {mx:.0f}s. The longest clip will be lowered to fit it automatically.")
+        if mx and mx < MIN_CLIP_SECONDS:
+            st.warning("That video is too short to make a clip from.")
+    if ss.get("cm_subs_on") and loaded and not any(s.get("transcript") or s.get("full_srt_cues") for s in loaded):
+        try:
+            _ok = get_openai_client() is not None
+        except Exception:
+            _ok = False
+        if not _ok:
+            st.warning("Subtitles need a transcript. Add OPENAI_API_KEY, or upload an .srt on the Auto-Clipper page. Without one the clip is made without subtitles.")
+
+    # ---------- 3 · generate ----------
+    st.markdown("**3 · Generate**")
+    if st.button("✂️ Generate campaign clip", type="primary", key="cm_generate_btn", width="stretch",
+                 disabled=not (loaded and ffmpeg_ready())):
+        res, warns, errs = cm_generate()
+        if res:
+            ss["cm_results"] = (list(ss.get("cm_results") or []) + res)[-6:]
+        for w in dict.fromkeys(warns):
+            st.warning(w)
+        for e in errs:
+            st.error(e)
+        if res:
+            st.success(f"Made {len(res)} clip(s). Preview, download and caption are below.")
+    if not loaded:
+        st.caption("Load a video above to enable Generate.")
+
+    # ---------- 4 · output ----------
+    results = [r for r in (ss.get("cm_results") or []) if isinstance(r, dict) and r.get("path") and Path(r["path"]).exists()]
+    if results:
+        st.markdown("**4 · Your clip**")
+    for k, r in reversed(list(enumerate(results))):
+        with st.container(border=True):
+            st.markdown(f"**{r.get('name', 'Campaign clip')}**")
+            try:
+                st.video(r["path"])
+            except Exception as exc:
+                st.error(f"The preview could not be shown ({exc}). The download below still works.")
+            _safe_download_button(f"⬇ Download MP4 ({Path(r['path']).stat().st_size / 1048576:.1f} MB)", r["path"], Path(r["path"]).name,
+                                  "video/mp4", f"cm_dl_{k}", type="primary", width="stretch")
+            if r.get("srt") and Path(r["srt"]).exists():
+                try:
+                    st.download_button("📄 Subtitles (.SRT)", Path(r["srt"]).read_bytes(), file_name=Path(r["srt"]).name, mime="application/x-subrip",
+                                       key=f"cm_srt_{k}", on_click="ignore")
+                except Exception:
+                    pass
+            st.markdown("**Post Caption** (copy button in the corner)")
+            st.code(r.get("caption") or "(no caption text: add tags / a disclosure above)", language="text")
+            if r.get("peak"):
+                st.caption("Hook: " + r["peak"])
+            for lvl, msg in r.get("checks", []):
+                {"ok": st.success, "warn": st.warning, "info": st.info}.get(lvl, st.info)(msg)
+
+
 NAV_PAGES = [
     "Quick Mode",
+    "Prompt Campaign",
     "Campaign & Auto-Clipper",
     "Manual Clipper (Start → End)",
     "Brand Kit & Settings",
@@ -10068,6 +10891,7 @@ NAV_PAGES = [
 ]
 NAV_ICONS = {
     "Quick Mode": "⚡",
+    "Prompt Campaign": "🎯",
     "Campaign & Auto-Clipper": "🚀",
     "Manual Clipper (Start → End)": "✂️",
     "Brand Kit & Settings": "🎨",
@@ -10077,6 +10901,7 @@ NAV_ICONS = {
 }
 NAV_SHORT = {
     "Quick Mode": "Quick",
+    "Prompt Campaign": "Prompt Campaign",
     "Campaign & Auto-Clipper": "Auto-Clip",
     "Manual Clipper (Start → End)": "Manual Clip",
     "Brand Kit & Settings": "Brand & Look",
@@ -13253,6 +14078,9 @@ elif page == "Brand Kit & Settings":
 
 
 # ----------------------------- PAGE 4: SAVED WORK ----------------------
+elif page == "Prompt Campaign":
+    render_prompt_campaign()
+
 elif page == "Studio Tools":
     render_studio_tools()
 
