@@ -11147,6 +11147,7 @@ def render_prompt_campaign() -> None:
 
 NAV_PAGES = [
     "Quick Mode",
+    "Plain Reshape",
     "Prompt Campaign",
     "Campaign & Auto-Clipper",
     "Manual Clipper (Start → End)",
@@ -11157,6 +11158,7 @@ NAV_PAGES = [
 ]
 NAV_ICONS = {
     "Quick Mode": "⚡",
+    "Plain Reshape": "📐",
     "Prompt Campaign": "🎯",
     "Campaign & Auto-Clipper": "🚀",
     "Manual Clipper (Start → End)": "✂️",
@@ -11167,6 +11169,7 @@ NAV_ICONS = {
 }
 NAV_SHORT = {
     "Quick Mode": "Quick",
+    "Plain Reshape": "Plain Reshape",
     "Prompt Campaign": "Prompt Campaign",
     "Campaign & Auto-Clipper": "Auto-Clip",
     "Manual Clipper (Start → End)": "Manual Clip",
@@ -11175,6 +11178,71 @@ NAV_SHORT = {
     "Studio Tools": "Studio Tools",
     "Saved Work": "Saved",
 }
+
+
+PLAIN_SHAPES = {"9:16 (TikTok, Reels, Shorts)": (1080, 1920), "4:5 (Instagram feed)": (1080, 1350),
+                "1:1 (Square)": (1080, 1080), "16:9 (Landscape)": (1920, 1080)}
+PLAIN_METHODS = ["Show everything (black bars)", "Show everything (white bars)", "Fill the frame (trims edges)"]
+
+
+def plain_reshape(source: str, out: str, out_w: int, out_h: int, method: str, position: float = 0.5) -> None:
+    """Resize and pad or crop only. Independent of brand kit, hooks, captions, logo and AI framing."""
+    if method == PLAIN_METHODS[2]:
+        fit = (f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+               f"crop={out_w}:{out_h}:(iw-ow)*{position:.2f}:(ih-oh)*{position:.2f}")
+    else:
+        colour = "white" if "white" in method else "black"
+        fit = (f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,"
+               f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color={colour}")
+    info = probe_video(source)
+    audio = ["-c:a", "copy"] if info["audio_codec"] == "aac" else ["-c:a", "aac", "-b:a", "192k"]
+    # FFmpeg applies the phone's rotation tag before the filters, so the result is stored upright
+    p = run_cmd(["ffmpeg", "-y", "-v", "error", "-i", source, "-map", "0:v:0", "-map", "0:a:0?",
+                 "-vf", f"scale='trunc(iw*sar/2)*2':ih,setsar=1,{fit},setsar=1",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-threads", "2",
+                 *audio, "-movflags", "+faststart", out], timeout=3600)
+    if p.returncode:
+        Path(out).unlink(missing_ok=True)
+        raise RuntimeError(p.stderr[-1200:] or "FFmpeg could not reshape this video.")
+
+
+def render_plain_reshape() -> None:
+    ss = st.session_state
+    st.subheader("📐 Plain Reshape")
+    st.caption("Changes the frame size only. No AI, effects, text, logo, filters or blurred backgrounds.")
+    up = st.file_uploader("Video", type=["mp4", "mov", "m4v", "mkv", "webm"], key="plain_up")
+    shape = st.selectbox("New shape", list(PLAIN_SHAPES), key="plain_shape")
+    method = st.radio("How to fit", PLAIN_METHODS, key="plain_method")
+    position = 0.5
+    if method == PLAIN_METHODS[2]:
+        position = st.slider("Which part to keep (left/top → right/bottom)", 0, 100, 50, key="plain_pos") / 100
+
+    sig = (up.name, up.size, shape, method, position) if up else None
+    if sig != ss.get("plain_sig"):              # never offer a result made from another file or setting
+        if ss.get("plain_out"):
+            Path(ss["plain_out"]).unlink(missing_ok=True)
+        ss["plain_out"], ss["plain_sig"] = None, sig
+
+    if st.button("Reshape video", type="primary", disabled=up is None, key="plain_go"):
+        src = None
+        try:
+            src = save_upload(up, show_progress=True)
+            out = src.with_name(f"{src.stem}_reshaped.mp4")
+            with st.spinner("Reshaping..."):
+                plain_reshape(str(src), str(out), *PLAIN_SHAPES[shape], method, position)
+            ss["plain_out"] = str(out)
+        except Exception as exc:
+            st.error(str(exc))
+        finally:
+            if src is not None:
+                src.unlink(missing_ok=True)
+
+    out = ss.get("plain_out")
+    if out and Path(out).exists():
+        st.success("Done.")
+        with open(out, "rb") as handle:
+            st.download_button("⬇️ Download MP4", handle, file_name=f"{Path(up.name).stem}_reshaped.mp4",
+                               mime="video/mp4", key="plain_dl")
 
 
 def _nav_label(p: str) -> str:
@@ -14398,6 +14466,9 @@ elif page == "Brand Kit & Settings":
 # ----------------------------- PAGE 4: SAVED WORK ----------------------
 elif page == "Prompt Campaign":
     render_prompt_campaign()
+
+elif page == "Plain Reshape":
+    render_plain_reshape()
 
 elif page == "Studio Tools":
     render_studio_tools()
